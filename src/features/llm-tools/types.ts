@@ -35,10 +35,6 @@ export type FunctionToolResult = {
   inputImages?: LlmImageInput[];
   replyMessageId?: number | null;
   generatedImageId?: string;
-  report?: {
-    documentHtml: string;
-    filename: string;
-  };
 };
 
 export type FunctionToolRunner = (

@@ -15,15 +15,15 @@ export type ImagesTable = {
 };
 
 export type SavedImageMediaType = "photo" | "document";
-export type StoredImage = Selectable<ImagesTable>;
+type StoredImage = Selectable<ImagesTable>;
 
-export type ImageSource = {
+type ImageSource = {
   url?: string;
   dataUrl?: string;
   mimeType?: string;
 };
 
-export type RichMessageImageMedia<Upload = never> = {
+type RichMessageImageMedia<Upload = never> = {
   id: string;
   media: {
     type: SavedImageMediaType;

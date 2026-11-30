@@ -8,7 +8,6 @@ import {
 } from "../utils/markdown.ts";
 import {
   escapeHtml,
-  normalizeHtmlFilename,
   normalizeWhitespace,
   truncateCodePoints,
 } from "../utils/text.ts";
@@ -62,7 +61,6 @@ import {
   type LlmDebugInfo,
   type LlmImageInput,
   type LlmProgressSegment,
-  type LlmReport,
   LlmRequestError,
   type LlmRequestInput,
   type LlmRequestMessageInput,
@@ -95,11 +93,9 @@ import { getMainProviderFailure } from "./llm-provider.ts";
 import { LlmSteering } from "./llm-steering.ts";
 import { MediaGroupCollector } from "./media-group-collector.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
+import { advanceMessageInterval } from "./message-intervals.ts";
 import type { MessageMetadata } from "./messages.ts";
-import {
-  incrementProactiveResponseMessageCount,
-  shouldTriggerProactiveResponse,
-} from "./proactive.ts";
+import { PROACTIVE_TRIGGER_CHANCE } from "./proactive.ts";
 import {
   AGENT_STOP_REASON,
   completeTask,
@@ -1484,10 +1480,6 @@ const TOOL_USAGE_EMOJIS: Partial<
   read_last_messages: { id: "5891169510483823323", fallback: "💬" },
   stop_pending_threads: { id: "6269316311172518259", fallback: "❌" },
   set_reply_message_id: { id: "5877468380125990242", fallback: "↩️" },
-  send_report: { id: "5877597667231534929", fallback: "📄" },
-  send_trading_report: { id: "5877597667231534929", fallback: "📄" },
-  get_markets_state: { id: "5900104897885376843", fallback: "📈" },
-  get_recent_news: { id: "6008090211181923982", fallback: "📰" },
   read_youtube_video: { id: "6005986106703613755", fallback: "▶️" },
   generate_image: { id: "5814690801665446789", fallback: "🖼️" },
   schedule_message: { id: "5967412305338568701", fallback: "⏰" },
@@ -1875,40 +1867,6 @@ function getReplyDeliveryOptions(
 }
 
 type TelegramAbortSignal = Parameters<Context["api"]["sendRichMessage"]>[3];
-
-async function sendReportResponse(
-  ctx: Context,
-  message: TextMessage,
-  report: LlmReport,
-  formattedResponse: FormattedLlmResponse,
-  replyMessageId?: number | null,
-  signal?: AbortSignal,
-): Promise<Array<{ message_id: number }>> {
-  const filename = normalizeHtmlFilename(report.filename);
-  const sentMessages = [];
-
-  // Upload straight from memory; no temporary file to create or clean up.
-  const sentDocument = await ctx.replyWithDocument(
-    new InputFile(new TextEncoder().encode(report.documentHtml), filename),
-    getReplyDeliveryOptions(message, replyMessageId),
-    signal as unknown as TelegramAbortSignal,
-  );
-  sentMessages.push(sentDocument);
-
-  sentMessages.push(
-    ...(await sendRichMarkdownResponse(
-      ctx,
-      message,
-      formattedResponse.richMarkdown || formattedResponse.toolFooter
-        ? formattedResponse
-        : "Report attached.",
-      replyMessageId,
-      signal,
-    )),
-  );
-
-  return sentMessages;
-}
 
 async function sendRichMarkdownResponse(
   ctx: Context,
@@ -2947,28 +2905,15 @@ async function handleChatRequest(
       ].join("\n\n");
     }
 
-    if (llmResponse.report) {
-      sentMessages.push(
-        ...(await sendReportResponse(
-          ctx,
-          message,
-          llmResponse.report,
-          formattedResponse,
-          responseReplyMessageId,
-          taskAbortController.signal,
-        )),
-      );
-    } else {
-      sentMessages.push(
-        ...(await sendRichMarkdownResponse(
-          ctx,
-          message,
-          formattedResponse,
-          responseReplyMessageId,
-          taskAbortController.signal,
-        )),
-      );
-    }
+    sentMessages.push(
+      ...(await sendRichMarkdownResponse(
+        ctx,
+        message,
+        formattedResponse,
+        responseReplyMessageId,
+        taskAbortController.signal,
+      )),
+    );
 
     responseSent = true;
 
@@ -3541,15 +3486,6 @@ function shouldSkipProactiveAgentResponse(
   );
 }
 
-export async function maybeSendProactiveAgentResponse(
-  ctx: Context,
-  message: ProactiveTriggerMessage,
-  chatId: number,
-): Promise<void> {
-  const respond = await prepareProactiveAgentResponse(ctx, message, chatId);
-  await respond?.();
-}
-
 export async function prepareProactiveAgentResponse(
   ctx: Context,
   message: ProactiveTriggerMessage,
@@ -3564,11 +3500,9 @@ export async function prepareProactiveAgentResponse(
     return;
   }
 
-  const { messageCount, enabled, intervalMessageCount } =
-    await incrementProactiveResponseMessageCount(ctx.database, chatId);
-
   if (
-    !shouldTriggerProactiveResponse(messageCount, enabled, intervalMessageCount)
+    !(await advanceMessageInterval(ctx.database, "proactive", chatId)) ||
+    Math.random() >= PROACTIVE_TRIGGER_CHANCE
   ) {
     return;
   }

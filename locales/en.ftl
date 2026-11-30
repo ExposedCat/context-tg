@@ -1,14 +1,14 @@
+command-help-description = Show what the bot can do
+command-emoji-description = Configure emoji packs
 command-settings-description = Change chat and personal settings
 command-banish-description = Disable automatic replies in this topic or chat
 command-calendar-description = Connect a Google calendar to this chat
-command-debug-description = Turn debug details on or off
 command-packs-description = List emoji packs
 command-tasks-description = Show recent tasks
 command-schedule-description = Show upcoming messages
 command-usage-description = Show usage limits
 
 settings-model-usage = Try: /model {$options} DEPLOYMENT_NAME
-settings-debug-usage = Try: /debug on|off
 settings-interval-usage = {$command} N|off — N is a whole number from 1 to {$max}
 settings-interval-status-enabled = {$count}
 settings-interval-status-disabled = off (last interval: {$count})
@@ -21,29 +21,11 @@ settings-value-low = Low
 settings-value-medium = Medium
 settings-value-high = High
 settings-value-xhigh = X High
-settings-value-off = Off
-settings-value-on = On
 
 settings-kind-debug = Debug
-settings-kind-debug-global = Global Debug
-settings-kind-reasoning = Reasoning effort
-settings-kind-reasoning-global = Global reasoning effort
 
-settings-configure-global-title = Settings for all chats:
-settings-configure-menu =
-    Emoji /packs
-    Trolling /trolling
-    Proactive responses /proactive
-settings-configure-menu-admin =
-    Emoji /packs
-    Models /model
-    Debug /debug
-    Trolling /trolling
-    Proactive responses /proactive
-settings-admin-warning-global = Only the bot admin can change settings for all chats.
 settings-admin-warning-chat = Ask the bot admin or a group admin to change these settings.
 
-settings-deployment-all = All
 settings-model-small = Small
 settings-model-big = Big
 settings-model-openminded = Open-Minded
@@ -51,24 +33,12 @@ settings-model-judge = Judge
 settings-model-image = Fallback
 settings-model-image_small = Image Small
 settings-model-image_big = Image Big
-settings-model-status-title = Current models:
 settings-model-not-set = (not set)
 settings-model-admin-only = Only the bot admin can change models.
 settings-model-updated = {$model} now uses {$deployment} in all chats.
 
-settings-debug-admin-only = Only the bot admin can change debug mode.
-settings-debug-current = Current debug mode: {$value}
-settings-debug-updated = Debug mode is now {$value} for this chat.
-
 settings-error-unknown-configuration = I don't recognize that setting.
 settings-error-debug-reasoning-admin-only = Only the bot admin can change debug and reasoning settings.
-settings-error-unknown-debug = I don't recognize that debug option.
-settings-error-unknown-reasoning = I don't recognize that reasoning option.
-settings-choose-debug-mode = Choose a value for {$setting}:
-settings-choose-deployment = Which model should use {$setting}?
-settings-debug-set = {$setting} is now {$value}.
-settings-choose-reasoning = Choose {$setting} for {$deployment}:
-settings-reasoning-set = {$setting} for {$deployment} is now {$value}.
 
 settings-trolling-description = I'll generate a trolling reply at every configured interval and send it only if the quality check approves.
 settings-trolling-disabled = Trolling is off for this chat.
@@ -148,3 +118,14 @@ configure-progress = Progress updates
 configure-router = Smart replies (automatic relevance and model selection)
 settings-model-router = Router
 banish-confirmation = Automatic replies are banished from this topic or chat. Direct requests still work.
+
+help-message =
+    See /settings
+    /banish proactive responses in this thread
+
+    See recent /tasks
+    See /schedule'd messages
+    See your /usage and limits
+
+    Configure chat /calendar
+    Configure /emoji

@@ -20,10 +20,7 @@ for (const [name, value] of Object.entries(TEST_ENV)) {
   Bun.env[name] = value;
 }
 
-const [{ canConfigureChat }, { formatConfigureMenu }] = await Promise.all([
-  import("./authorization.ts"),
-  import("./state.ts"),
-]);
+const { canConfigureChat } = await import("./authorization.ts");
 
 type ChatType = "group" | "private" | "supergroup";
 type MemberStatus = "administrator" | "creator" | "member";
@@ -72,28 +69,4 @@ test("ordinary members and non-admin private users cannot configure", async () =
   strictEqual(member.getChatMemberCalls(), 1);
   strictEqual(await canConfigureChat(privateUser.ctx), false);
   strictEqual(privateUser.getChatMemberCalls(), 0);
-});
-
-test("configure menu only shows owner-only commands to the bot admin", () => {
-  const translate = ((key: string) =>
-    key === "settings-configure-menu-admin"
-      ? "Models /model\nDebug /debug"
-      : "") as Context["t"];
-
-  strictEqual(
-    formatConfigureMenu(translate, "configure", true).includes("/model"),
-    true,
-  );
-  strictEqual(
-    formatConfigureMenu(translate, "configure", true).includes("/debug"),
-    true,
-  );
-  strictEqual(
-    formatConfigureMenu(translate, "configure", false).includes("/model"),
-    false,
-  );
-  strictEqual(
-    formatConfigureMenu(translate, "configure", false).includes("/debug"),
-    false,
-  );
 });

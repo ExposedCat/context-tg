@@ -800,7 +800,10 @@ test("DMs preserve normal continuation, topics, photos, and reply branches with 
   const { createPrivateTopicMiddleware } = await import("./private-topics.ts");
   const resolvePrivateTopic = createPrivateTopicMiddleware();
   const { getThread, migrateThreads } = await import("./threads.ts");
-  const { maybeSendProactiveAgentResponse } = await import("./chat.ts");
+  const { prepareProactiveAgentResponse } = await import("./chat.ts");
+  const maybeSendProactiveAgentResponse = async (
+    ...args: Parameters<typeof prepareProactiveAgentResponse>
+  ) => await (await prepareProactiveAgentResponse(...args))?.();
   const { setLlmDeploymentName } = await import("./llm-deployments.ts");
   const { persistChatRouterEnabled } = await import("./llm-models.ts");
   const database = await initDatabase()();
@@ -2352,8 +2355,14 @@ test("guest rich messages include saved image media mappings", async () => {
 });
 
 test("exhausted balances skip proactive and troll work before context lookup", async () => {
-  const { maybeSendProactiveAgentResponse } = await import("./chat.ts");
-  const { maybeSendPeriodicTroll } = await import("./trolling.ts");
+  const { prepareProactiveAgentResponse } = await import("./chat.ts");
+  const { preparePeriodicTroll } = await import("./trolling.ts");
+  const maybeSendProactiveAgentResponse = async (
+    ...args: Parameters<typeof prepareProactiveAgentResponse>
+  ) => await (await prepareProactiveAgentResponse(...args))?.();
+  const maybeSendPeriodicTroll = async (
+    ...args: Parameters<typeof preparePeriodicTroll>
+  ) => await (await preparePeriodicTroll(...args))?.();
   const { consumeUsage } = await import("./usage.ts");
   const database = await initDatabase()();
   try {
@@ -2757,16 +2766,15 @@ test("oversized user input is rejected before generation, task creation, or cred
 test("automatic response checks allow ADMIN_ID even when the group has no credits", async () => {
   const { prepareProactiveAgentResponse } = await import("./chat.ts");
   const { preparePeriodicTroll } = await import("./trolling.ts");
-  const { setProactiveResponseInterval } = await import("./proactive.ts");
-  const { setTrollingInterval } = await import("./trolling.ts");
+  const { setMessageInterval } = await import("./message-intervals.ts");
   const { handleUsageCommand } = await import("./usage.ts");
   const database = await initDatabase()();
   const originalRandom = Math.random;
   Math.random = () => 0;
   try {
     await handleUsageCommand(database, -100, "-50", true, (key) => key);
-    await setProactiveResponseInterval(database, -100, 1);
-    await setTrollingInterval(database, -100, 1);
+    await setMessageInterval(database, "proactive", -100, 1);
+    await setMessageInterval(database, "trolling", -100, 1);
     const chat = { id: -100, type: "supergroup", title: "Test" } as const;
     const sender = { id: 1, is_bot: false, first_name: "Admin" };
     const message = {

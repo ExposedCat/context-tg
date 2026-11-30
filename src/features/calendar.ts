@@ -20,24 +20,20 @@ async function canSetCalendar(ctx: Context): Promise<boolean> {
   );
 }
 
+// Commands get a private reply that quotes them; callbacks have no message to quote.
 function replyOptions(ctx: Context) {
   return {
-    ...(ctx.msg?.message_thread_id
-      ? { message_thread_id: ctx.msg.message_thread_id }
-      : {}),
-    ...(ctx.message?.ephemeral_message_id !== undefined
-      ? {
-          reply_parameters: {
-            ephemeral_message_id: ctx.message.ephemeral_message_id,
-          },
-        }
-      : {}),
+    ...(ctx.msg?.message_thread_id && {
+      message_thread_id: ctx.msg.message_thread_id,
+    }),
+    reply_parameters: {
+      message_id: ctx.message?.message_id,
+      ephemeral_message_id: ctx.message?.ephemeral_message_id,
+    },
     ...(ctx.from &&
-    (ctx.chat?.type === "group" || ctx.chat?.type === "supergroup")
-      ? {
-          ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
-        }
-      : {}),
+      ctx.chat?.type !== "private" && {
+        ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
+      }),
   };
 }
 

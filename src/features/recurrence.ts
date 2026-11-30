@@ -8,7 +8,7 @@ export type Recurrence = {
   timezone: string;
 };
 
-export class RecurrenceValidationError extends Error {}
+class RecurrenceValidationError extends Error {}
 
 function invalid(message: string): never {
   throw new RecurrenceValidationError(message);

@@ -27,11 +27,10 @@ const {
   getChatProgressEnabled,
   getChatRouterEnabled,
 } = await import("./llm-models.ts");
-const { getTrollingSettings, setTrollingInterval } = await import(
-  "./trolling.ts"
+const { getMessageIntervalSettings, setMessageInterval } = await import(
+  "./message-intervals.ts"
 );
-const { getProactiveResponseSettings, setProactiveResponseInterval } =
-  await import("./proactive.ts");
+const { getTrollingMode } = await import("./trolling-mode.ts");
 const { getFinanceMcpEnabled, migrateUserSettings } = await import(
   "./user-settings.ts"
 );
@@ -160,7 +159,7 @@ test("rich configure navigation, persistence and authorization", async () => {
     deepStrictEqual(
       calls.find((call) => call.method === "sendRichMessage")?.payload
         .reply_parameters,
-      { ephemeral_message_id: 17 },
+      { message_id: 0, ephemeral_message_id: 17 },
     );
     deepStrictEqual(
       calls.find((call) => call.method === "sendRichMessage")?.payload
@@ -212,6 +211,45 @@ test("rich configure navigation, persistence and authorization", async () => {
       { receiver_user_id: 3 },
     );
     match(html(), /data="cfg:finance:3:on"/);
+    const command = async (name: string, user: number) => {
+      calls.length = 0;
+      await bot.handleUpdate({
+        update_id: ++updateId,
+        message: {
+          message_id: 4,
+          date: 1,
+          chat,
+          from: from(user),
+          text: `/${name}`,
+          entities: [
+            { type: "bot_command", offset: 0, length: name.length + 1 },
+          ],
+        },
+      });
+      return calls.find(
+        (call) =>
+          call.method === "sendMessage" || call.method === "sendRichMessage",
+      );
+    };
+    const help = await command("help", 3);
+    strictEqual(help?.method, "sendMessage");
+    strictEqual(
+      help?.payload.text,
+      "See /settings\n/banish proactive responses in this thread\n\nSee recent /tasks\nSee /schedule'd messages\nSee your /usage and limits\n\nConfigure chat /calendar\nConfigure /emoji",
+    );
+    deepStrictEqual(help?.payload.ephemeral_message_parameters, {
+      receiver_user_id: 3,
+    });
+    const deniedEmoji = await command("emoji", 3);
+    strictEqual(deniedEmoji?.method, "sendMessage");
+    strictEqual(
+      deniedEmoji?.payload.text,
+      "Ask the bot admin or a group admin to change these settings.",
+    );
+    const emoji = await command("emoji", 2);
+    strictEqual(emoji?.method, "sendRichMessage");
+    match(html(), /data="cfg:menu"/);
+    ok(!html().includes('data="cfg:emoji"'));
     for (const action of [
       "emoji",
       "models",
@@ -310,39 +348,44 @@ test("rich configure navigation, persistence and authorization", async () => {
     match(html(), /<td>Fallback<\/td>/);
     match(html(), /<td>Image Small<\/td>/);
     match(html(), /<td>Image Big<\/td>/);
-    await setTrollingInterval(database, chat.id, 137);
+    await setMessageInterval(database, "trolling", chat.id, 137);
     await click("cfg:trolling:off");
     ok(!html().includes("<code>"));
     await click("cfg:trolling:on");
     match(html(), /Enabled<\/tg-button> · <code>\/trolling 137<\/code><\/p>/);
     strictEqual(
-      (await getTrollingSettings(database, chat.id)).intervalMessageCount,
+      (await getMessageIntervalSettings(database, "trolling", chat.id))
+        .intervalMessageCount,
       137,
     );
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "clean");
+    strictEqual(await getTrollingMode(database, chat.id), "clean");
     match(html(), /data="cfg:trolling-mode:mild"/);
     await click("cfg:trolling-mode:mild");
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
     match(html(), /data="cfg:trolling-mode:clean"/);
     match(html(), /style="primary" data="cfg:trolling-mode:mild"/);
-    strictEqual((await getTrollingSettings(database, -200)).mode, "clean");
-    await setTrollingInterval(database, chat.id, 138);
+    strictEqual(await getTrollingMode(database, -200), "clean");
+    await setMessageInterval(database, "trolling", chat.id, 138);
     await click("cfg:trolling:off");
     await click("cfg:trolling-mode:aggressive");
-    strictEqual((await getTrollingSettings(database, chat.id)).enabled, false);
+    strictEqual(
+      (await getMessageIntervalSettings(database, "trolling", chat.id)).enabled,
+      false,
+    );
     await click("cfg:trolling-mode:mild");
     await click("cfg:trolling:on");
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
     await click("cfg:trolling-mode:clean");
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "clean");
+    strictEqual(await getTrollingMode(database, chat.id), "clean");
     strictEqual(
-      (await getTrollingSettings(database, chat.id)).intervalMessageCount,
+      (await getMessageIntervalSettings(database, "trolling", chat.id))
+        .intervalMessageCount,
       138,
     );
     await click("cfg:trolling-mode:mild", 2);
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
     await click("cfg:trolling-mode:clean", 3);
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
     ok(
       calls.some(
         (call) =>
@@ -350,19 +393,16 @@ test("rich configure navigation, persistence and authorization", async () => {
       ),
     );
     await click("cfg:trolling-mode:aggressive", 2);
-    strictEqual(
-      (await getTrollingSettings(database, chat.id)).mode,
-      "aggressive",
-    );
+    strictEqual(await getTrollingMode(database, chat.id), "aggressive");
     await click("cfg:trolling-mode:mild", 2);
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
     await click("cfg:trolling-mode:invalid");
-    strictEqual((await getTrollingSettings(database, chat.id)).mode, "mild");
-    await setProactiveResponseInterval(database, chat.id, 83);
+    strictEqual(await getTrollingMode(database, chat.id), "mild");
+    await setMessageInterval(database, "proactive", chat.id, 83);
     await click("cfg:proactive:off");
     await click("cfg:proactive:on");
     strictEqual(
-      (await getProactiveResponseSettings(database, chat.id))
+      (await getMessageIntervalSettings(database, "proactive", chat.id))
         .intervalMessageCount,
       83,
     );

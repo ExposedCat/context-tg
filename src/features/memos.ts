@@ -3,11 +3,7 @@ import { type ColumnType, type Generated, type Selectable, sql } from "kysely";
 import OpenAI from "openai";
 import type { Context } from "../bot.ts";
 import { formatLocalDateMinute } from "../utils/date.ts";
-import {
-  escapeHtml,
-  escapeXmlAttribute,
-  normalizeWhitespace,
-} from "../utils/text.ts";
+import { escapeXmlAttribute, normalizeWhitespace } from "../utils/text.ts";
 import type { AgentId } from "./agents/types.ts";
 import type { Database } from "./database.ts";
 import { APP_ENV } from "./env.ts";
@@ -18,8 +14,8 @@ import {
   withLlmFallback,
 } from "./llm-provider.ts";
 
-export const MEMO_BUCKETS = ["chat", "user", "self"] as const;
-export type MemoBucket = (typeof MEMO_BUCKETS)[number];
+const MEMO_BUCKETS = ["chat", "user", "self"] as const;
+type MemoBucket = (typeof MEMO_BUCKETS)[number];
 type StoredMemoAgentId = AgentId | "tofu";
 
 export type MemosTable = {
@@ -66,13 +62,6 @@ const MEMO_PRUNING_RESPONSE_FORMAT = {
     required: ["remove_ids"],
   },
 } as const;
-const MEMO_AGENT_LABELS = {
-  normal: "Laylo",
-  tofu: "Tofu Laylo",
-  guest: "Guest Laylo",
-  troll: "Troll Laylo",
-} as const satisfies Record<StoredMemoAgentId, string>;
-
 export async function migrateMemos(database: Database): Promise<void> {
   await sql`
     CREATE TABLE IF NOT EXISTS memos (
@@ -363,7 +352,7 @@ async function pruneExpiredMemosForChat(
   });
 }
 
-export async function dropExpiredMemos(
+async function dropExpiredMemos(
   database: Database,
   chatId?: number,
 ): Promise<void> {
@@ -406,22 +395,6 @@ export async function listMemos(
       memo.bucket !== "user" ||
       (userId !== undefined && memo.user_id === userId),
   );
-}
-
-export async function listAllMemos(
-  database: Database,
-  chatId: number,
-): Promise<Memo[]> {
-  await dropExpiredMemos(database, chatId);
-
-  return await database
-    .selectFrom("memos")
-    .selectAll()
-    .where("chat_id", "=", chatId)
-    .orderBy("agent_id", "asc")
-    .orderBy("created_at", "asc")
-    .orderBy("id", "asc")
-    .execute();
 }
 
 export async function saveMemo(
@@ -485,33 +458,7 @@ export async function forgetMemo(
   return true;
 }
 
-export async function forgetMemoById(
-  database: Database,
-  chatId: number,
-  id: number,
-): Promise<boolean> {
-  await dropExpiredMemos(database, chatId);
-  const memo = await database
-    .selectFrom("memos")
-    .select("id")
-    .where("chat_id", "=", chatId)
-    .where("id", "=", id)
-    .executeTakeFirst();
-
-  if (!memo) {
-    return false;
-  }
-
-  await database
-    .deleteFrom("memos")
-    .where("chat_id", "=", chatId)
-    .where("id", "=", id)
-    .execute();
-
-  return true;
-}
-
-export async function flushAllMemos(
+async function flushAllMemos(
   database: Database,
   chatId: number,
 ): Promise<number> {
@@ -585,88 +532,6 @@ export function formatMemosMetadataSection(
     formatMemorySubsection("personal", selfMemos),
     "</memory>",
   ].join("\n");
-}
-
-export async function buildMemosMetadataSection(
-  database: Database,
-  chatId: number,
-  agentId: AgentId,
-  userId?: number,
-  userName?: string,
-): Promise<string | undefined> {
-  const memos = await listMemos(database, chatId, agentId, userId);
-
-  return formatMemosMetadataSection(memos, userName);
-}
-
-function formatMemoAgentLabel(agentId: StoredMemoAgentId): string {
-  return MEMO_AGENT_LABELS[agentId];
-}
-
-function formatMemoHtml(memo: Memo, index: number): string {
-  const userLabel =
-    memo.bucket === "user" && memo.user_id !== null
-      ? ` <code>user:${memo.user_id}</code>`
-      : "";
-
-  return [
-    `${index + 1}. <code>#${memo.id}</code> <code>${escapeHtml(
-      memo.bucket,
-    )}</code>${userLabel}`,
-    `<blockquote>${escapeHtml(memo.text)}</blockquote>`,
-  ].join("\n");
-}
-
-function formatMemosHtml(memos: readonly Memo[]): string {
-  if (memos.length === 0) {
-    return "No active memos.";
-  }
-
-  const grouped = new Map<StoredMemoAgentId, Memo[]>();
-
-  for (const memo of memos) {
-    const group = grouped.get(memo.agent_id) ?? [];
-    group.push(memo);
-    grouped.set(memo.agent_id, group);
-  }
-
-  return [...grouped.entries()]
-    .map(([agentId, agentMemos]) =>
-      [
-        `<b>${escapeHtml(formatMemoAgentLabel(agentId))}</b>`,
-        agentMemos.map(formatMemoHtml).join("\n\n"),
-      ].join("\n"),
-    )
-    .join("\n\n");
-}
-
-export async function replyWithMemos(ctx: Context): Promise<void> {
-  if (!ctx.chat) {
-    return;
-  }
-
-  await ctx.reply(
-    formatMemosHtml(await listAllMemos(ctx.database, ctx.chat.id)),
-    {
-      parse_mode: "HTML",
-    },
-  );
-}
-
-export async function replyWithRemoveMemoById(
-  ctx: Context,
-  id: number,
-): Promise<void> {
-  if (!ctx.chat) {
-    return;
-  }
-
-  if (!(await forgetMemoById(ctx.database, ctx.chat.id, id))) {
-    await ctx.reply(`No active memo #${id}.`);
-    return;
-  }
-
-  await ctx.reply(`Removed memo #${id}.`);
 }
 
 export async function replyWithFlushAllMemos(ctx: Context): Promise<void> {

@@ -22,15 +22,15 @@ import {
   persistChatRouterEnabled,
 } from "./llm-models.ts";
 import {
-  getProactiveResponseSettings,
-  setProactiveResponseEnabled,
-} from "./proactive.ts";
+  getMessageIntervalSettings,
+  setMessageIntervalEnabled,
+} from "./message-intervals.ts";
 import {
-  getTrollingSettings,
-  setTrollingEnabled,
+  getTrollingMode,
+  isTrollingMode,
   setTrollingMode,
-} from "./trolling.ts";
-import { isTrollingMode, TROLLING_MODES } from "./trolling-mode.ts";
+  TROLLING_MODES,
+} from "./trolling-mode.ts";
 import { getFinanceMcpEnabled, setFinanceMcpEnabled } from "./user-settings.ts";
 
 export const configureComposer = new Composer<Context>();
@@ -59,7 +59,7 @@ async function packKey(name: string): Promise<string> {
   ).join("");
 }
 
-export async function buildRichConfigureMessage(
+async function buildRichConfigureMessage(
   ctx: Context,
   page: Page = "menu",
   selected?: LlmSettingsDeployment,
@@ -126,13 +126,14 @@ export async function buildRichConfigureMessage(
   } else if (page === "models") {
     html = `<table><tr><th>${t("configure-kind")}</th><th>${t("configure-deployment")}</th></tr>${LLM_DEPLOYMENT_OPTIONS.map((model) => `<tr><td>${escapeHtml(model.id.startsWith("image") ? ctx.t(`settings-model-${model.id}`) : model.id)}</td><td>${escapeHtml(model.deploymentName || ctx.t("settings-model-not-set"))}</td></tr>`).join("")}</table><p>${t("configure-model-usage")}</p>`;
   } else if (page === "trolling" || page === "proactive") {
-    const status =
-      page === "trolling"
-        ? await getTrollingSettings(ctx.database, ctx.chat.id)
-        : await getProactiveResponseSettings(ctx.database, ctx.chat.id);
+    const status = await getMessageIntervalSettings(
+      ctx.database,
+      page,
+      ctx.chat.id,
+    );
     html = `<p>${escapeHtml(ctx.t(`configure-${page}-description`, { count: status.intervalMessageCount }))}</p><p>${toggle(ctx, `${page}:${status.enabled ? "off" : "on"}`, status.enabled)}${status.enabled ? ` · <code>/${page} ${status.intervalMessageCount}</code>` : ""}</p>`;
     if (page === "trolling") {
-      const { mode } = await getTrollingSettings(ctx.database, chatId);
+      const mode = await getTrollingMode(ctx.database, chatId);
       html += `<p>${t("configure-trolling-mode")}</p><tg-button-row>${TROLLING_MODES.map((value) => button(ctx.t(`trolling-mode-${value}`), `trolling-mode:${value}`, mode === value ? "primary" : undefined)).join("")}</tg-button-row>`;
     }
   } else {
@@ -172,20 +173,51 @@ export async function buildRichConfigureMessage(
   return { html, skip_entity_detection: true };
 }
 
+configureComposer.command("help", async (ctx) => {
+  if (!ctx.chat || !ctx.from) return;
+  await ctx.reply(ctx.t("help-message"), {
+    reply_parameters: {
+      message_id: ctx.msg.message_id,
+      ephemeral_message_id: ctx.msg.ephemeral_message_id,
+    },
+    ...(ctx.chat.type !== "private" && {
+      ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
+    }),
+  });
+});
+
 configureComposer.command("settings", async (ctx) => {
   if (!ctx.chat || !ctx.from) return;
   await ctx.replyWithRichMessage(await buildRichConfigureMessage(ctx), {
-    ...(ctx.message?.ephemeral_message_id !== undefined
-      ? {
-          reply_parameters: {
-            ephemeral_message_id: ctx.message.ephemeral_message_id,
-          },
-        }
-      : {}),
-    ...(ctx.chat.type === "group" || ctx.chat.type === "supergroup"
-      ? { ephemeral_message_parameters: { receiver_user_id: ctx.from.id } }
-      : {}),
+    reply_parameters: {
+      message_id: ctx.msg.message_id,
+      ephemeral_message_id: ctx.msg.ephemeral_message_id,
+    },
+    ...(ctx.chat.type !== "private" && {
+      ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
+    }),
   });
+});
+
+configureComposer.command("emoji", async (ctx) => {
+  if (!ctx.chat || !ctx.from) return;
+  const options = {
+    reply_parameters: {
+      message_id: ctx.msg.message_id,
+      ephemeral_message_id: ctx.msg.ephemeral_message_id,
+    },
+    ...(ctx.chat.type !== "private" && {
+      ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
+    }),
+  };
+  if (!(await canConfigureChat(ctx))) {
+    await ctx.reply(ctx.t("settings-admin-warning-chat"), options);
+    return;
+  }
+  await ctx.replyWithRichMessage(
+    await buildRichConfigureMessage(ctx, "emoji"),
+    options,
+  );
 });
 
 configureComposer.callbackQuery(/^cfg:/, async (ctx) => {
@@ -259,11 +291,12 @@ configureComposer.callbackQuery(/^cfg:/, async (ctx) => {
   ) {
     page = action;
     if (target) {
-      const setEnabled =
-        action === "trolling"
-          ? setTrollingEnabled
-          : setProactiveResponseEnabled;
-      await setEnabled(ctx.database, ctx.chat.id, target === "on");
+      await setMessageIntervalEnabled(
+        ctx.database,
+        action,
+        ctx.chat.id,
+        target === "on",
+      );
     }
   } else if (action === "trolling-mode" && isTrollingMode(target)) {
     await setTrollingMode(ctx.database, ctx.chat.id, target);

@@ -37,14 +37,14 @@ export const ADMIN_CALENDAR_OPERATIONS = new Set<CalendarOperation>([
 ]);
 const text = { type: "string", maxLength: 8000 };
 const boolean = { type: "boolean" };
-export const CALENDAR_ID = {
+const CALENDAR_ID = {
   type: "string",
   minLength: 1,
   maxLength: 1024,
   description:
     "An ID returned by list_calendars. Only this chat's verified calendars are accessible.",
 };
-export const EVENT_ID = { type: "string", pattern: "^[A-Za-z0-9_-]{1,1024}$" };
+const EVENT_ID = { type: "string", pattern: "^[A-Za-z0-9_-]{1,1024}$" };
 const eventTime = {
   type: "object",
   additionalProperties: false,

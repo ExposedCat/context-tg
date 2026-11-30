@@ -60,8 +60,8 @@ test("visuals keep their markup while failed plots become warning notes", async 
   const html = await expandHtmlPlots(
     [
       "<html><div class='v-card'>",
-      "<tg-plot>y = x &lt; 0 ? -x : x^2</tg-plot>",
-      "<tg-plot>y = missing(x)</tg-plot>",
+      "<media-plot>y = x &lt; 0 ? -x : x^2</media-plot>",
+      "<media-plot>y = missing(x)</media-plot>",
       "</div></html>",
     ].join(""),
   );
@@ -77,7 +77,7 @@ test("visuals keep their markup while failed plots become warning notes", async 
 test("slow plots time out without blocking the bot", async () => {
   const started = performance.now();
   const html = await expandHtmlPlots(
-    "<html><tg-plot>f(n) = n < 1 ? 0 : f(n - 1) + f(n - 1)\ny = f(40)</tg-plot></html>",
+    "<html><media-plot>f(n) = n < 1 ? 0 : f(n - 1) + f(n - 1)\ny = f(40)</media-plot></html>",
     undefined,
     200,
   );

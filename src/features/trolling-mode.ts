@@ -1,4 +1,5 @@
 import type { Database } from "./database.ts";
+import { DEFAULT_INTERVAL_MESSAGE_COUNT } from "./message-intervals.ts";
 
 export const TROLLING_MODES = ["clean", "mild", "aggressive"] as const;
 export type TrollingMode = (typeof TROLLING_MODES)[number];
@@ -31,18 +32,45 @@ ${MODE_INSTRUCTIONS[selected]}
 </trolling_mode>`;
 }
 
-export async function getTrollingModeInstructions(
+export async function getTrollingMode(
   database: Database,
   chatId: number,
-): Promise<string> {
+): Promise<TrollingMode> {
   const row = await database
     .selectFrom("chat_trolling")
     .select("trolling_mode")
     .where("chat_id", "=", chatId)
     .executeTakeFirst();
   // A chat without a settings row uses the documented schema default.
-  const mode = row
+  return row
     ? parseStoredTrollingMode(row.trolling_mode)
     : DEFAULT_TROLLING_MODE;
-  return buildTrollingModeInstructions(mode);
+}
+
+export async function setTrollingMode(
+  database: Database,
+  chatId: number,
+  mode: TrollingMode,
+): Promise<void> {
+  parseStoredTrollingMode(mode);
+  await database
+    .insertInto("chat_trolling")
+    .values({
+      chat_id: chatId,
+      message_count: 0,
+      interval_message_count: DEFAULT_INTERVAL_MESSAGE_COUNT,
+      enabled: 1,
+      trolling_mode: mode,
+    })
+    .onConflict((conflict) =>
+      conflict.column("chat_id").doUpdateSet({ trolling_mode: mode }),
+    )
+    .execute();
+}
+
+export async function getTrollingModeInstructions(
+  database: Database,
+  chatId: number,
+): Promise<string> {
+  return buildTrollingModeInstructions(await getTrollingMode(database, chatId));
 }

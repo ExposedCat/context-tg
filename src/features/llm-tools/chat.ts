@@ -228,13 +228,13 @@ function formatMessageData(
   return data;
 }
 
-export function formatMessagesJson(
+function formatMessagesJson(
   messages: readonly MessageMetadata[] | readonly MessageSearchResult[],
 ): string {
   return JSON.stringify(messages.map(formatMessageData), null, 2);
 }
 
-export function formatSearchWindowsJson(
+function formatSearchWindowsJson(
   windows: readonly MessageSearchWindow[],
 ): string {
   return JSON.stringify(

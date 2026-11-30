@@ -16,19 +16,19 @@ import {
 } from "./recurrence.ts";
 import { disabledLinkPreviewOptions as linkPreviewOptions } from "./telegram.ts";
 
-export type ScheduledMessageStatus =
+type ScheduledMessageStatus =
   | "scheduled"
   | "sending"
   | "sent"
   | "failed"
   | "canceled";
-export type CronMessageStatus =
+type CronMessageStatus =
   | "active"
   | "sending"
   | "failed"
   | "completed"
   | "canceled";
-export type CronIntervalUnit =
+type CronIntervalUnit =
   | "dayOfMonth"
   | "dayOfWeek"
   | "hour"
@@ -119,8 +119,8 @@ export type CronMessagesTable = {
   >;
 };
 
-export type ScheduledMessage = Selectable<ScheduledMessagesTable>;
-export type CronMessage = Selectable<CronMessagesTable>;
+type ScheduledMessage = Selectable<ScheduledMessagesTable>;
+type CronMessage = Selectable<CronMessagesTable>;
 type CreateScheduledMessage = Insertable<ScheduledMessagesTable>;
 type CreateCronMessage = Insertable<CronMessagesTable>;
 type TelegramApi = Context["api"];
@@ -1042,7 +1042,7 @@ export async function createCronMessage(
   return cronMessage;
 }
 
-export async function cancelScheduledMessage(
+async function cancelScheduledMessage(
   database: Database,
   chatId: number,
   id: string,
@@ -1249,7 +1249,7 @@ function formatCronMessageLine(row: CronMessage, index: number): string {
   return `${number}. ${label}\n${description}${next}${state} /cancel_c${number}`;
 }
 
-export function formatScheduleList(
+function formatScheduleList(
   scheduledMessages: ScheduledMessage[],
   cronMessages: CronMessage[],
   useCustomEmoji = true,

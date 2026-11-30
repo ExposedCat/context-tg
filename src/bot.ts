@@ -37,6 +37,11 @@ const TELEGRAM_RATE_LIMIT_MAX_RETRIES = 5;
 const BOT_COMMAND_LOCALES = ["ru", "uk", "de"] as const;
 const BOT_COMMANDS = [
   {
+    command: "help",
+    descriptionKey: "command-help-description",
+    is_ephemeral: true,
+  },
+  {
     command: "settings",
     descriptionKey: "command-settings-description",
     is_ephemeral: true,
@@ -46,7 +51,11 @@ const BOT_COMMANDS = [
     descriptionKey: "command-banish-description",
     is_ephemeral: true,
   },
-  { command: "debug", descriptionKey: "command-debug-description" },
+  {
+    command: "emoji",
+    descriptionKey: "command-emoji-description",
+    is_ephemeral: true,
+  },
   { command: "packs", descriptionKey: "command-packs-description" },
   { command: "tasks", descriptionKey: "command-tasks-description" },
   { command: "schedule", descriptionKey: "command-schedule-description" },
@@ -154,19 +163,31 @@ export function initBot(token: string, database: Database) {
 
   return async () => {
     await bot.init();
-    const getLocalizedCommands = (locale: string) =>
+    const getLocalizedCommands = (locale: string, ephemeral: boolean) =>
       BOT_COMMANDS.map(({ command, descriptionKey, ...options }) => ({
         command,
         description: i18n.t(locale, descriptionKey),
-        ...options,
+        ...(ephemeral ? options : {}),
       }));
 
-    await bot.api.setMyCommands(getLocalizedCommands("en"));
-
-    for (const locale of BOT_COMMAND_LOCALES) {
-      await bot.api.setMyCommands(getLocalizedCommands(locale), {
-        language_code: locale,
+    // Private chats can't send ephemeral commands, so they get the menu without
+    // the flag. Writing each scope also replaces menus left by earlier deploys,
+    // since group and private scopes take precedence over the default one.
+    for (const [type, ephemeral] of [
+      ["default", false],
+      ["all_private_chats", false],
+      ["all_group_chats", true],
+    ] as const) {
+      const scope = { type };
+      await bot.api.setMyCommands(getLocalizedCommands("en", ephemeral), {
+        scope,
       });
+      for (const locale of BOT_COMMAND_LOCALES) {
+        await bot.api.setMyCommands(getLocalizedCommands(locale, ephemeral), {
+          scope,
+          language_code: locale,
+        });
+      }
     }
 
     await startScheduleDispatcher(database, bot.api);

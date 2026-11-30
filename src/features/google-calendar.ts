@@ -4,7 +4,7 @@ import { CALENDAR_SCOPES } from "./google-calendar-scopes.ts";
 
 export { CALENDAR_SCOPES } from "./google-calendar-scopes.ts";
 
-export type CalendarMetadata = {
+type CalendarMetadata = {
   id: string;
   summary: string;
   timeZone: string;
@@ -19,7 +19,7 @@ export type CalendarTime = {
   dateTime?: string;
   timeZone?: string;
 };
-export type CalendarAttendee = {
+type CalendarAttendee = {
   email?: string;
   self?: boolean;
   responseStatus?: string;

@@ -7,7 +7,7 @@ import {
   search,
 } from "./messages.ts";
 
-export type MessageSearchWindowMessage = MessageMetadata & {
+type MessageSearchWindowMessage = MessageMetadata & {
   is_anchor: boolean;
   is_reply_context: boolean;
 };

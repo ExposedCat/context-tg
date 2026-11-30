@@ -1,7 +1,7 @@
 import { logs, SeverityNumber } from "@opentelemetry/api-logs";
 
-export type LlmCallChatType = "private" | "group";
-export type LlmCallMode = "normal" | "guest";
+type LlmCallChatType = "private" | "group";
+type LlmCallMode = "normal" | "guest";
 export type LlmCallStatus = "success" | "with_errors" | "failed";
 
 export type LlmProviderOperation =
@@ -46,7 +46,7 @@ export function emitLlmProviderAttempt(attributes: LlmProviderAttempt): void {
   });
 }
 
-export type LlmCallTimingPayload = {
+type LlmCallTimingPayload = {
   duration_ms: number;
   progress_intervals_ms: number[];
   progress_count: number;

@@ -30,10 +30,10 @@ export class CreditLimitError extends Error {
     this.name = "CreditLimitError";
   }
 }
-export type UsageStatus = { used: number; quota: number; unlimited: boolean };
-export type CreditKind = "request" | "tool" | "web_search" | "image_attempt";
+type UsageStatus = { used: number; quota: number; unlimited: boolean };
+type CreditKind = "request" | "tool" | "web_search" | "image_attempt";
 export type CreditCharge = (kind: CreditKind, tool?: string) => Promise<void>;
-export const CREDIT_PRICES = {
+const CREDIT_PRICES = {
   request: 1,
   tool: 1,
   web_search: 1,
@@ -78,7 +78,7 @@ export async function migrateUsage(database: Database) {
 export function getUsageDate(date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
-export function defaultQuota(chatId: number): number {
+function defaultQuota(chatId: number): number {
   return chatId < 0 ? 50 : 20;
 }
 export async function getUsageStatus(

@@ -6,15 +6,9 @@ import {
   setLlmDeploymentName,
 } from "./llm-deployments.ts";
 
-export type ReasoningEffort =
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh";
+type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 export type ReasoningSetting = ReasoningEffort | null;
-export type ChatLlmSettingKey = "reasoning" | "debug";
+type ChatLlmSettingKey = "reasoning" | "debug";
 type StoredChatLlmSettingKey = ChatLlmSettingKey | "progress" | "router";
 export type LlmSettingsDeployment = LlmDeploymentId | "all";
 export type LlmSettingsTable = {
@@ -42,7 +36,7 @@ const OBSOLETE_WEB_SEARCH_SETTING_KEYS = [
   ...LLM_DEPLOYMENT_OPTIONS.map((deployment) => `websearch:${deployment.id}`),
 ] as const;
 
-export function isReasoningEffort(value: string): value is ReasoningEffort {
+function isReasoningEffort(value: string): value is ReasoningEffort {
   return (
     value === "none" ||
     value === "minimal" ||
@@ -63,7 +57,7 @@ export function parseReasoningSetting(
   return isReasoningEffort(value) ? value : undefined;
 }
 
-export function parseDebugModeSetting(value: string): boolean | undefined {
+function parseDebugModeSetting(value: string): boolean | undefined {
   switch (value.toLocaleLowerCase()) {
     case "on":
       return true;
@@ -84,16 +78,9 @@ export function getReasoningEffort(): ReasoningSetting {
   return reasoningEffort;
 }
 
-export function setReasoningEffort(effort: ReasoningSetting): ReasoningSetting {
+function setReasoningEffort(effort: ReasoningSetting): ReasoningSetting {
   reasoningEffort = effort;
   return reasoningEffort;
-}
-
-export async function persistReasoningEffort(
-  database: LlmSettingsDatabase,
-  effort: ReasoningSetting,
-): Promise<ReasoningSetting> {
-  return await persistGlobalReasoningEffort(database, "all", effort);
 }
 
 export async function persistLlmDeploymentName(
@@ -245,35 +232,6 @@ async function getResolvedGlobalLlmSetting(
   ]);
 
   return deploymentValue !== undefined ? deploymentValue : allValue;
-}
-
-async function persistGlobalLlmSetting(
-  database: LlmSettingsDatabase,
-  deployment: LlmSettingsDeployment,
-  key: ChatLlmSettingKey,
-  value: string | null,
-) {
-  const settingKey = getGlobalLlmSettingKey(key, deployment);
-
-  if (deployment !== "all") {
-    await persistLlmSetting(database, settingKey, value);
-    return;
-  }
-
-  await database.transaction().execute(async (transaction) => {
-    if (key === "reasoning") {
-      await transaction
-        .deleteFrom("llm_settings")
-        .where("key", "in", getGlobalLlmDeploymentSettingKeys(key))
-        .execute();
-    }
-
-    await transaction
-      .insertInto("llm_settings")
-      .values({ key: settingKey, value })
-      .onConflict((conflict) => conflict.column("key").doUpdateSet({ value }))
-      .execute();
-  });
 }
 
 async function getDirectChatLlmSetting(
@@ -446,7 +404,7 @@ export async function getChatDebugMode(
   return setting === undefined ? await getGlobalDebugMode(database) : setting;
 }
 
-export async function getGlobalReasoningEffort(
+async function getGlobalReasoningEffort(
   database: LlmSettingsDatabase,
   deployment: LlmSettingsDeployment,
 ): Promise<ReasoningSetting> {
@@ -461,7 +419,7 @@ export async function getGlobalReasoningEffort(
   return setting === undefined ? getReasoningEffort() : setting;
 }
 
-export async function getGlobalDebugMode(
+async function getGlobalDebugMode(
   database: LlmSettingsDatabase,
 ): Promise<boolean> {
   const stored = await getDirectGlobalLlmSetting(database, "all", "debug");
@@ -469,33 +427,6 @@ export async function getGlobalDebugMode(
     stored === undefined ? undefined : parseStoredDebugMode(stored);
 
   return setting ?? false;
-}
-
-export async function persistGlobalReasoningEffort(
-  database: LlmSettingsDatabase,
-  deployment: LlmSettingsDeployment,
-  effort: ReasoningSetting,
-): Promise<ReasoningSetting> {
-  await persistGlobalLlmSetting(database, deployment, "reasoning", effort);
-
-  if (deployment === "all") {
-    setReasoningEffort(effort);
-  }
-
-  return effort;
-}
-
-export async function persistGlobalDebugMode(
-  database: LlmSettingsDatabase,
-  enabled: boolean,
-): Promise<boolean> {
-  await persistGlobalLlmSetting(
-    database,
-    "all",
-    "debug",
-    formatStoredDebugMode(enabled),
-  );
-  return enabled;
 }
 
 export async function persistChatReasoningEffort(

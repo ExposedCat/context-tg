@@ -11,8 +11,8 @@ import {
 } from "./banish.ts";
 import { prepareProactiveAgentResponse } from "./chat.ts";
 import { initDatabase } from "./database.ts";
-import { setProactiveResponseInterval } from "./proactive.ts";
-import { preparePeriodicTroll, setTrollingInterval } from "./trolling.ts";
+import { setMessageInterval } from "./message-intervals.ts";
+import { preparePeriodicTroll } from "./trolling.ts";
 
 const forum = {
   id: -100,
@@ -222,8 +222,8 @@ test("banished topics skip proactive and troll work and invalidate prepared auto
   ctx.database = database;
   try {
     Math.random = () => 0;
-    await setProactiveResponseInterval(database, forum.id, 1);
-    await setTrollingInterval(database, forum.id, 1);
+    await setMessageInterval(database, "proactive", forum.id, 1);
+    await setMessageInterval(database, "trolling", forum.id, 1);
     const proactive = await prepareProactiveAgentResponse(
       ctx,
       message,

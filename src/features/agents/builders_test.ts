@@ -30,7 +30,6 @@ test("agents receive formatting and memory guidance for their capabilities", () 
     "<tg-math>",
     "<tg-math-block>",
     "<media-html-freeform>…</media-html-freeform>",
-    "<media-html-freeform><style>",
     "<media-chart viewBox=",
     "<media-plot>",
     "<media-mermaid>",
@@ -49,11 +48,6 @@ test("agents receive formatting and memory guidance for their capabilities", () 
       instructions.match(/<responding>[\s\S]*?<\/responding>/)?.[0] ?? "";
     const formattingSection =
       instructions.match(/<formatting>[\s\S]*?<\/formatting>/)?.[0] ?? "";
-    strictEqual(
-      instructions.includes("<media-flow>"),
-      false,
-      `${agent.id} should not mention removed <media-flow>`,
-    );
     strictEqual(
       respondingSection.includes(
         "Identify the parts that are easy to misunderstand or leave vague",

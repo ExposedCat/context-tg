@@ -52,10 +52,10 @@ export type GuestResponseThreadsTable = {
 
 export type Thread = Selectable<ThreadsTable>;
 export type CreateThread = Insertable<ThreadsTable>;
-export type ThreadKey = Pick<Thread, "chat_id" | "message_id">;
+type ThreadKey = Pick<Thread, "chat_id" | "message_id">;
 export type GuestThreadLinksTable = ThreadsTable & { conversation_key: string };
-export type GuestResponseThread = Selectable<GuestResponseThreadsTable>;
-export type CreateGuestResponseThread = Insertable<GuestResponseThreadsTable>;
+type GuestResponseThread = Selectable<GuestResponseThreadsTable>;
+type CreateGuestResponseThread = Insertable<GuestResponseThreadsTable>;
 
 export async function migrateThreads(database: Database) {
   await database.schema

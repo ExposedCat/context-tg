@@ -27,11 +27,9 @@ const { initDatabase } = await import("./database.ts");
 const { getLlmDeployment, setLlmDeploymentName } = await import(
   "./llm-deployments.ts"
 );
-const { setTrollingEnabled, setTrollingInterval } = await import(
-  "./trolling.ts"
+const { setMessageInterval, setMessageIntervalEnabled } = await import(
+  "./message-intervals.ts"
 );
-const { setProactiveResponseEnabled, setProactiveResponseInterval } =
-  await import("./proactive.ts");
 const { consumeUsage, getUsageStatus, createTextCreditCharge } = await import(
   "./usage.ts"
 );
@@ -209,12 +207,17 @@ test("automatic responses choose one before generation and advance both counters
       },
     ]) {
       await step(test.name, async () => {
-        await setTrollingInterval(database, chat.id, 2);
-        await setProactiveResponseInterval(database, chat.id, 2);
+        await setMessageInterval(database, "trolling", chat.id, 2);
+        await setMessageInterval(database, "proactive", chat.id, 2);
         if (test.trollDisabled)
-          await setTrollingEnabled(database, chat.id, false);
+          await setMessageIntervalEnabled(database, "trolling", chat.id, false);
         if (test.proactiveDisabled)
-          await setProactiveResponseEnabled(database, chat.id, false);
+          await setMessageIntervalEnabled(
+            database,
+            "proactive",
+            chat.id,
+            false,
+          );
         verdict = test.verdict ?? '{"valid":true}';
         models.length = 0;
         sent.length = 0;

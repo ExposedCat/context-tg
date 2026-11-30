@@ -11,7 +11,7 @@ import { fetchLlmProvider, withLlmFallback } from "./llm-provider.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
 
-export type RememberedMessage = {
+type RememberedMessage = {
   message_id: number;
   chat?: { type: string };
   message_thread_id?: number;

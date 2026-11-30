@@ -1,8 +1,8 @@
-export type MediaGroupItem = {
+type MediaGroupItem = {
   message_id: number;
 };
 
-export type MediaGroupCollectorOptions = {
+type MediaGroupCollectorOptions = {
   idleMs: number;
   maxAgeMs: number;
   maxGroups: number;

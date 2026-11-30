@@ -1,7 +1,7 @@
 import { guestAgent } from "./guest.ts";
 import { normalAgent } from "./normal.ts";
 import { trollAgent } from "./troll.ts";
-import type { AgentDefinition, AgentId } from "./types.ts";
+import type { AgentDefinition } from "./types.ts";
 
 export type { AgentDefinition, AgentId, AgentModel } from "./types.ts";
 export { guestAgent, normalAgent, trollAgent };
@@ -109,8 +109,4 @@ export function stripMessageAgentName(
   }
 
   return text.trim();
-}
-
-export function isAgentId(value: string | null | undefined): value is AgentId {
-  return AGENTS.some((agent) => agent.id === value);
 }

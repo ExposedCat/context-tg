@@ -1,4 +1,4 @@
-import { sql } from "kysely";
+import { type ColumnType, sql } from "kysely";
 import type { Context } from "../bot.ts";
 import { trollAgent } from "./agents/index.ts";
 import { areAutomaticResponsesBanished } from "./banish.ts";
@@ -11,6 +11,10 @@ import {
   formatSystemPromptMessageXml,
   getPromptDateTimeFromEpochSeconds,
 } from "./llm-prompt.ts";
+import {
+  advanceMessageInterval,
+  DEFAULT_INTERVAL_MESSAGE_COUNT,
+} from "./message-intervals.ts";
 import type { MessageMetadata } from "./messages.ts";
 import {
   createMessageReactionTracker,
@@ -19,7 +23,7 @@ import {
 import { createLlmCallTelemetry } from "./telemetry.ts";
 import {
   DEFAULT_TROLLING_MODE,
-  parseStoredTrollingMode,
+  getTrollingMode,
   type TrollingMode,
 } from "./trolling-mode.ts";
 import {
@@ -40,16 +44,9 @@ export type ChatTrollingTable = {
   message_count: number;
   interval_message_count: number;
   enabled: number;
-  trolling_mode: TrollingMode;
+  trolling_mode: ColumnType<TrollingMode, TrollingMode | undefined>;
 };
 
-export type TrollingSettings = {
-  enabled: boolean;
-  intervalMessageCount: number;
-  mode: TrollingMode;
-};
-
-export const DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT = 100;
 const TROLLING_CONTEXT_MESSAGE_COUNT = 11;
 
 export async function migrateTrolling(database: Database) {
@@ -61,7 +58,7 @@ export async function migrateTrolling(database: Database) {
       column.notNull().defaultTo(0),
     )
     .addColumn("interval_message_count", "integer", (column) =>
-      column.notNull().defaultTo(DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT),
+      column.notNull().defaultTo(DEFAULT_INTERVAL_MESSAGE_COUNT),
     )
     .addColumn("enabled", "integer", (column) => column.notNull().defaultTo(1))
     .addColumn("trolling_mode", "text", (column) =>
@@ -73,7 +70,7 @@ export async function migrateTrolling(database: Database) {
     await database.schema
       .alterTable("chat_trolling")
       .addColumn("interval_message_count", "integer", (column) =>
-        column.notNull().defaultTo(DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT),
+        column.notNull().defaultTo(DEFAULT_INTERVAL_MESSAGE_COUNT),
       )
       .execute();
   } catch {
@@ -146,155 +143,6 @@ function formatContextMessage(message: MessageMetadata): string {
   );
 }
 
-async function incrementTrollingMessageCount(
-  database: Database,
-  chatId: number,
-): Promise<{ messageCount: number } & TrollingSettings> {
-  return await database.transaction().execute(async (transaction) => {
-    await transaction
-      .insertInto("chat_trolling")
-      .values({
-        chat_id: chatId,
-        message_count: 0,
-        interval_message_count: DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT,
-        enabled: 1,
-        trolling_mode: DEFAULT_TROLLING_MODE,
-      })
-      .onConflict((conflict) => conflict.column("chat_id").doNothing())
-      .execute();
-
-    await transaction
-      .updateTable("chat_trolling")
-      .set({ message_count: sql<number>`message_count + 1` })
-      .where("chat_id", "=", chatId)
-      .execute();
-
-    const row = await transaction
-      .selectFrom("chat_trolling")
-      .select([
-        "message_count",
-        "interval_message_count",
-        "enabled",
-        "trolling_mode",
-      ])
-      .where("chat_id", "=", chatId)
-      .executeTakeFirst();
-
-    return {
-      messageCount: row?.message_count ?? 0,
-      enabled: row?.enabled !== 0,
-      mode: row
-        ? parseStoredTrollingMode(row.trolling_mode)
-        : DEFAULT_TROLLING_MODE,
-      intervalMessageCount:
-        row?.interval_message_count ?? DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT,
-    };
-  });
-}
-
-export async function setTrollingInterval(
-  database: Database,
-  chatId: number,
-  intervalMessageCount: number,
-): Promise<void> {
-  await database
-    .insertInto("chat_trolling")
-    .values({
-      chat_id: chatId,
-      message_count: 0,
-      interval_message_count: intervalMessageCount,
-      enabled: 1,
-      trolling_mode: DEFAULT_TROLLING_MODE,
-    })
-    .onConflict((conflict) =>
-      conflict.column("chat_id").doUpdateSet({
-        message_count: 0,
-        interval_message_count: intervalMessageCount,
-        enabled: 1,
-      }),
-    )
-    .execute();
-}
-
-export async function setTrollingEnabled(
-  database: Database,
-  chatId: number,
-  enabled: boolean,
-): Promise<void> {
-  await database
-    .insertInto("chat_trolling")
-    .values({
-      chat_id: chatId,
-      message_count: 0,
-      interval_message_count: DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT,
-      enabled: enabled ? 1 : 0,
-      trolling_mode: DEFAULT_TROLLING_MODE,
-    })
-    .onConflict((conflict) =>
-      conflict.column("chat_id").doUpdateSet({
-        message_count: 0,
-        enabled: enabled ? 1 : 0,
-      }),
-    )
-    .execute();
-}
-
-export async function getTrollingSettings(
-  database: Database,
-  chatId: number,
-): Promise<TrollingSettings> {
-  const row = await database
-    .selectFrom("chat_trolling")
-    .select(["interval_message_count", "enabled", "trolling_mode"])
-    .where("chat_id", "=", chatId)
-    .executeTakeFirst();
-
-  return {
-    enabled: row?.enabled !== 0,
-    mode: row
-      ? parseStoredTrollingMode(row.trolling_mode)
-      : DEFAULT_TROLLING_MODE,
-    intervalMessageCount:
-      row?.interval_message_count ?? DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT,
-  };
-}
-
-export async function setTrollingMode(
-  database: Database,
-  chatId: number,
-  mode: TrollingMode,
-): Promise<void> {
-  parseStoredTrollingMode(mode);
-  await database
-    .insertInto("chat_trolling")
-    .values({
-      chat_id: chatId,
-      message_count: 0,
-      interval_message_count: DEFAULT_TROLLING_INTERVAL_MESSAGE_COUNT,
-      enabled: 1,
-      trolling_mode: mode,
-    })
-    .onConflict((conflict) =>
-      conflict.column("chat_id").doUpdateSet({
-        trolling_mode: mode,
-      }),
-    )
-    .execute();
-}
-
-function shouldTriggerTrolling(
-  messageCount: number,
-  enabled: boolean,
-  intervalMessageCount: number,
-): boolean {
-  return (
-    enabled &&
-    messageCount > 0 &&
-    intervalMessageCount > 0 &&
-    messageCount % intervalMessageCount === 0
-  );
-}
-
 function buildTrollingRequest(
   triggerSenderName: string,
   messages: MessageMetadata[],
@@ -318,16 +166,6 @@ type TrollTriggerMessage = TopicFields & {
   reply_to_message?: TopicFields;
 };
 
-export async function maybeSendPeriodicTroll(
-  ctx: Context,
-  message: TrollTriggerMessage,
-  sender: Sender,
-  chatId: number,
-): Promise<void> {
-  const respond = await preparePeriodicTroll(ctx, message, sender, chatId);
-  await respond?.();
-}
-
 export async function preparePeriodicTroll(
   ctx: Context,
   message: TrollTriggerMessage,
@@ -337,12 +175,7 @@ export async function preparePeriodicTroll(
   if (await areAutomaticResponsesBanished(ctx.database, chatId, message))
     return;
   if (!(await hasUsageRemaining(ctx.database, chatId, ctx.from?.id))) return;
-  const { messageCount, enabled, intervalMessageCount } =
-    await incrementTrollingMessageCount(ctx.database, chatId);
-
-  if (!shouldTriggerTrolling(messageCount, enabled, intervalMessageCount)) {
-    return;
-  }
+  if (!(await advanceMessageInterval(ctx.database, "trolling", chatId))) return;
 
   return () => sendPeriodicTroll(ctx, message, sender, chatId);
 }
@@ -430,7 +263,7 @@ async function sendPeriodicTroll(
   )
     return;
 
-  const { mode } = await getTrollingSettings(ctx.database, chatId);
+  const mode = await getTrollingMode(ctx.database, chatId);
   const { valid } = await requestTrollingValidation(
     {
       messages: messages.map(formatContextMessage),

@@ -9,13 +9,13 @@ import {
   qdrantRequest,
 } from "./messages.ts";
 
-export type LastMessagesContext = {
+type LastMessagesContext = {
   chatId: number;
   messageId?: number;
   threadId?: MessageThreadScope;
 };
 
-export type MessageWindowContext = {
+type MessageWindowContext = {
   chatId: number;
   anchorMessageId: number;
   before: number;

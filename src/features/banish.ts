@@ -103,17 +103,14 @@ banishComposer.hears(/^\/banish(?:@([\w]+))?\s*$/i, async (ctx, next) => {
   await ctx.reply(
     ctx.t(allowed ? "banish-confirmation" : "settings-admin-warning-chat"),
     {
-      ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
-      ...(message.message_thread_id !== undefined
-        ? { message_thread_id: message.message_thread_id }
-        : {}),
-      ...(message.ephemeral_message_id !== undefined
-        ? {
-            reply_parameters: {
-              ephemeral_message_id: message.ephemeral_message_id,
-            },
-          }
-        : {}),
+      ...(message.message_thread_id !== undefined && {
+        message_thread_id: message.message_thread_id,
+      }),
+      // A public command was deleted above, so only an ephemeral one can be quoted.
+      reply_parameters: { ephemeral_message_id: message.ephemeral_message_id },
+      ...(ctx.chat.type !== "private" && {
+        ephemeral_message_parameters: { receiver_user_id: ctx.from.id },
+      }),
     },
   );
 });

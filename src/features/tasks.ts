@@ -28,8 +28,8 @@ export type TasksTable = {
 };
 
 export type Task = Selectable<TasksTable>;
-export type CreateTask = Insertable<TasksTable>;
-export type TaskKey = Pick<Task, "chat_id" | "message_id">;
+type CreateTask = Insertable<TasksTable>;
+type TaskKey = Pick<Task, "chat_id" | "message_id">;
 export type TaskStatus = "working" | "finished" | "failed" | "canceled";
 type TaskDateValue = string | number;
 
@@ -313,7 +313,7 @@ export async function stopPendingThreads(
   return stopped;
 }
 
-export async function listRecentTasks(
+async function listRecentTasks(
   database: Database,
   chatId: number,
   limit = RECENT_TASKS_LIMIT,
@@ -469,7 +469,7 @@ function formatTaskLine(
   return `${firstLine}\n${secondLineParts.join(" - ")}`;
 }
 
-export function formatTasksList(
+function formatTasksList(
   tasks: Task[],
   chat: TaskChat,
   resumableTaskIds = new Set<number>(),

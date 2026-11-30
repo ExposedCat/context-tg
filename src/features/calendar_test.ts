@@ -812,7 +812,11 @@ test("Calendar /settings and setup commands enforce actor/admin/message binding 
       fallback,
       "an uneditable setup message must still deliver the verification error",
     );
-    strictEqual(fallback.payload.reply_parameters, undefined);
+    // Callbacks have no command to quote; the ids serialize away to {}.
+    deepStrictEqual(
+      JSON.parse(JSON.stringify(fallback.payload.reply_parameters)),
+      {},
+    );
     deepStrictEqual(fallback.payload.ephemeral_message_parameters, {
       receiver_user_id: 2,
     });

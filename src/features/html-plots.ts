@@ -1,6 +1,6 @@
 import type { PlotInput } from "./html-plot-engine.ts";
 
-const PLOT = /<((?:media|tg)-plot)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
+const PLOT = /<media-plot\b([^>]*)>([\s\S]*?)<\/media-plot\s*>/gi;
 const MAX_PLOTS = 4;
 const PLOT_TIMEOUT_MS = 15_000;
 
@@ -21,7 +21,7 @@ export async function expandHtmlPlots(
 
   const plots = matches
     .slice(0, MAX_PLOTS)
-    .map(([, , attributes = "", body = ""]) => ({ attributes, body }));
+    .map(([, attributes = "", body = ""]) => ({ attributes, body }));
   const results = await runPlotWorker(plots, timeoutMs, signal);
   let index = 0;
   return html.replace(PLOT, () => {

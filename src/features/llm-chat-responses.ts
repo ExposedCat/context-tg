@@ -1,4 +1,4 @@
-import type { ColumnType, Selectable } from "kysely";
+import type { ColumnType } from "kysely";
 import type OpenAI from "openai";
 import type { Database } from "./database.ts";
 import type { ConversationMemory } from "./llm-memory.ts";
@@ -17,8 +17,6 @@ export type LlmResponseHistoryTable = {
   created_at: string;
   updated_at: string;
 };
-
-export type LlmResponseHistory = Selectable<LlmResponseHistoryTable>;
 
 export async function migrateLlmResponseHistory(database: Database) {
   await database.schema

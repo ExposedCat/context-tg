@@ -3067,7 +3067,7 @@ test("web search adds a surcharge and denied tools never execute", async () => {
 
 test("troll requests load the current chat trolling mode, including follow-ups", async () => {
   const { trollAgent } = await import("./agents/index.ts");
-  const { setTrollingMode } = await import("./trolling.ts");
+  const { setTrollingMode } = await import("./trolling-mode.ts");
   const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
   const requests: Array<Record<string, unknown>> = [];
@@ -3159,7 +3159,8 @@ test("troll requests load the current chat trolling mode, including follow-ups",
 });
 
 test("trolling migration upgrades existing rows without changing state", async () => {
-  const { migrateTrolling, setTrollingMode } = await import("./trolling.ts");
+  const { migrateTrolling } = await import("./trolling.ts");
+  const { setTrollingMode } = await import("./trolling-mode.ts");
   const { sql } = await import("kysely");
   const database = await initDatabase()();
   try {
@@ -3208,8 +3209,10 @@ test("trolling migration upgrades existing rows without changing state", async (
 });
 
 test("two-mode trolling preferences migrate once to mild and clean", async () => {
-  const { migrateTrolling, getTrollingSettings, setTrollingMode } =
-    await import("./trolling.ts");
+  const { migrateTrolling } = await import("./trolling.ts");
+  const { getTrollingMode, setTrollingMode } = await import(
+    "./trolling-mode.ts"
+  );
   const { sql } = await import("kysely");
   const database = await initDatabase()();
   try {
@@ -3227,11 +3230,11 @@ test("two-mode trolling preferences migrate once to mild and clean", async () =>
       database,
     );
     await migrateTrolling(database);
-    strictEqual((await getTrollingSettings(database, 500)).mode, "mild");
-    strictEqual((await getTrollingSettings(database, 501)).mode, "clean");
+    strictEqual(await getTrollingMode(database, 500), "mild");
+    strictEqual(await getTrollingMode(database, 501), "clean");
     await setTrollingMode(database, 500, "aggressive");
     await migrateTrolling(database);
-    strictEqual((await getTrollingSettings(database, 500)).mode, "aggressive");
+    strictEqual(await getTrollingMode(database, 500), "aggressive");
     const row = await database
       .selectFrom("chat_trolling")
       .select(["message_count", "interval_message_count", "enabled"])
@@ -3518,9 +3521,11 @@ test("trolling validation telemetry tracks verdicts, response failures and API f
 });
 
 test("periodic trolling delivers to the selected context message or without a reply", async () => {
-  const { maybeSendPeriodicTroll, setTrollingInterval } = await import(
-    "./trolling.ts"
-  );
+  const { preparePeriodicTroll } = await import("./trolling.ts");
+  const { setMessageInterval } = await import("./message-intervals.ts");
+  const maybeSendPeriodicTroll = async (
+    ...args: Parameters<typeof preparePeriodicTroll>
+  ) => await (await preparePeriodicTroll(...args))?.();
   const { getLlmDeployment } = await import("./llm-deployments.ts");
   const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
@@ -3684,7 +3689,7 @@ test("periodic trolling delivers to the selected context message or without a re
         approved = !test.rejected;
         validations = 0;
         sent.length = 0;
-        await setTrollingInterval(database, -100, 1);
+        await setMessageInterval(database, "trolling", -100, 1);
         await maybeSendPeriodicTroll(
           ctx,
           {
@@ -3729,9 +3734,11 @@ test("periodic trolling delivers to the selected context message or without a re
 });
 
 test("periodic trolling always generates at its interval and sends only approved replies", async () => {
-  const { maybeSendPeriodicTroll, setTrollingInterval } = await import(
-    "./trolling.ts"
-  );
+  const { preparePeriodicTroll } = await import("./trolling.ts");
+  const { setMessageInterval } = await import("./message-intervals.ts");
+  const maybeSendPeriodicTroll = async (
+    ...args: Parameters<typeof preparePeriodicTroll>
+  ) => await (await preparePeriodicTroll(...args))?.();
   const { getUsageStatus } = await import("./usage.ts");
   const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
@@ -3810,7 +3817,7 @@ test("periodic trolling always generates at its interval and sends only approved
   Math.random = () => 1; // The old 25% trigger would suppress all these replies.
   try {
     setLlmDeploymentName("openminded", "test-troll-model");
-    await setTrollingInterval(database, -100, 2);
+    await setMessageInterval(database, "trolling", -100, 2);
     const receive = () =>
       maybeSendPeriodicTroll(
         ctx,

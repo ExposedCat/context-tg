@@ -3,7 +3,7 @@ import type { LlmProgressSegment, ToolName } from "./llm.ts";
 export const PROGRESS_INTERVAL_MS = 30_000;
 export const PROGRESS_TOOL_INTERVAL_MS = 60_000;
 export const PROGRESS_PLACEHOLDER_INTERVAL_MS = 5 * 60_000;
-export const PROGRESS_PLACEHOLDERS = [
+const PROGRESS_PLACEHOLDERS = [
   "Thinking...",
   "Working...",
   "Analyzing...",
@@ -29,8 +29,6 @@ const TOOL_PROGRESS_LABELS = {
     "read recent messages",
     "read recent messages {count} times",
   ],
-  get_markets_state: ["checked markets", "checked markets {count} times"],
-  get_recent_news: ["read recent news", "read recent news {count} times"],
   read_youtube_video: ["read YouTube video", "read {count} YouTube videos"],
   generate_image: ["generated image", "generated {count} images"],
   set_reply_message_id: [
@@ -43,11 +41,6 @@ const TOOL_PROGRESS_LABELS = {
   ],
   ignore: ["skipped response", "skipped {count} responses"],
   like: ["liked message", "liked message {count} times"],
-  send_report: ["prepared report", "prepared {count} reports"],
-  send_trading_report: [
-    "prepared trading report",
-    "prepared {count} trading reports",
-  ],
   schedule_message: ["scheduled message", "scheduled {count} messages"],
   cron_message: [
     "scheduled recurring message",

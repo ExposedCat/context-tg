@@ -1,13 +1,13 @@
+command-help-description = Показать, что умеет бот
+command-emoji-description = Настроить наборы эмодзи
 command-settings-description = Изменить настройки чата и личные настройки
 command-banish-description = Отключить автоматические ответы в этой теме или чате
-command-debug-description = Включить или выключить отладку
 command-packs-description = Показать наборы эмодзи
 command-tasks-description = Показать последние задачи
 command-schedule-description = Показать будущие сообщения
 command-usage-description = Показать лимиты
 
 settings-model-usage = Пример: /model {$options} ИМЯ_МОДЕЛИ
-settings-debug-usage = Пример: /debug on|off
 settings-interval-usage = {$command} N|off — N — целое число от 1 до {$max}
 settings-interval-status-enabled = {$count}
 settings-interval-status-disabled = выключено (последний интервал: {$count})
@@ -20,29 +20,11 @@ settings-value-low = Низкая
 settings-value-medium = Средняя
 settings-value-high = Высокая
 settings-value-xhigh = Очень высокая
-settings-value-off = Выключено
-settings-value-on = Включено
 
 settings-kind-debug = Отладка
-settings-kind-debug-global = Отладка для всех чатов
-settings-kind-reasoning = Глубина рассуждений
-settings-kind-reasoning-global = Общая глубина рассуждений
 
-settings-configure-global-title = Настройки для всех чатов:
-settings-configure-menu =
-    Эмодзи /packs
-    Троллинг /trolling
-    Проактивные ответы /proactive
-settings-configure-menu-admin =
-    Эмодзи /packs
-    Модели /model
-    Отладка /debug
-    Троллинг /trolling
-    Проактивные ответы /proactive
-settings-admin-warning-global = Менять настройки для всех чатов может только администратор бота.
 settings-admin-warning-chat = Попросите администратора бота или группы изменить эти настройки.
 
-settings-deployment-all = Все
 settings-model-small = Маленькая
 settings-model-big = Большая
 settings-model-openminded = Непредвзятая
@@ -50,24 +32,12 @@ settings-model-judge = Судья
 settings-model-image = Резервная
 settings-model-image_small = Изображения: маленькая
 settings-model-image_big = Изображения: большая
-settings-model-status-title = Текущие модели:
 settings-model-not-set = (не задано)
 settings-model-admin-only = Менять модели может только администратор бота.
 settings-model-updated = Теперь «{$model}» использует «{$deployment}» во всех чатах.
 
-settings-debug-admin-only = Менять режим отладки может только администратор бота.
-settings-debug-current = Текущий режим отладки: {$value}
-settings-debug-updated = Отладка для этого чата: {$value}.
-
 settings-error-unknown-configuration = Не понимаю, что это за настройка.
 settings-error-debug-reasoning-admin-only = Менять отладку и глубину рассуждений может только администратор бота.
-settings-error-unknown-debug = Не понимаю, что это за режим отладки.
-settings-error-unknown-reasoning = Не понимаю, что это за глубина рассуждений.
-settings-choose-debug-mode = Настройка «{$setting}». Выберите значение:
-settings-choose-deployment = Для какой модели настроить параметр «{$setting}»?
-settings-debug-set = «{$setting}»: {$value}.
-settings-choose-reasoning = Выберите значение параметра «{$setting}» для модели «{$deployment}»:
-settings-reasoning-set = «{$setting}» для модели «{$deployment}»: {$value}.
 
 settings-trolling-description = На каждом заданном интервале буду придумывать ответ для троллинга и отправлять его только после проверки качества.
 settings-trolling-disabled = Троллинг в этом чате выключен.
@@ -150,3 +120,14 @@ configure-progress = Обновления о ходе работы
 configure-router = Умные ответы (автовыбор уместности и модели)
 settings-model-router = Маршрутизатор
 banish-confirmation = Автоматические ответы изгнаны из этой темы или чата. Прямые обращения по-прежнему работают.
+
+help-message =
+    Открыть /settings
+    /banish — отключить проактивные ответы в этой теме
+
+    Последние задачи: /tasks
+    Запланированные сообщения: /schedule
+    Ваш расход и лимиты: /usage
+
+    Настроить /calendar чата
+    Настроить /emoji

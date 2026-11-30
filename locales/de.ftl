@@ -1,13 +1,13 @@
+command-help-description = Zeigen, was der Bot kann
+command-emoji-description = Emoji-Pakete konfigurieren
 command-settings-description = Chat- und persönliche Einstellungen ändern
 command-banish-description = Automatische Antworten in diesem Thema oder Chat deaktivieren
-command-debug-description = Debug-Modus ein- oder ausschalten
 command-packs-description = Emoji-Pakete anzeigen
 command-tasks-description = Letzte Aufgaben zeigen
 command-schedule-description = Kommende Nachrichten zeigen
 command-usage-description = Nutzungslimits zeigen
 
 settings-model-usage = Beispiel: /model {$options} MODELLNAME
-settings-debug-usage = Beispiel: /debug on|off
 settings-interval-usage = {$command} N|off — N ist eine ganze Zahl von 1 bis {$max}
 settings-interval-status-enabled = {$count}
 settings-interval-status-disabled = aus (letztes Intervall: {$count})
@@ -20,29 +20,11 @@ settings-value-low = Niedrig
 settings-value-medium = Mittel
 settings-value-high = Hoch
 settings-value-xhigh = Sehr hoch
-settings-value-off = Aus
-settings-value-on = Ein
 
 settings-kind-debug = Debug-Modus
-settings-kind-debug-global = Debug-Modus für alle Chats
-settings-kind-reasoning = Denkaufwand
-settings-kind-reasoning-global = Allgemeiner Denkaufwand
 
-settings-configure-global-title = Einstellungen für alle Chats:
-settings-configure-menu =
-    Emoji /packs
-    Trolling /trolling
-    Proaktive Antworten /proactive
-settings-configure-menu-admin =
-    Emoji /packs
-    Modelle /model
-    Debug-Modus /debug
-    Trolling /trolling
-    Proaktive Antworten /proactive
-settings-admin-warning-global = Nur der Bot-Admin kann die Einstellungen für alle Chats ändern.
 settings-admin-warning-chat = Bitte einen Bot- oder Gruppen-Admin, diese Einstellungen zu ändern.
 
-settings-deployment-all = Alle
 settings-model-small = Klein
 settings-model-big = Groß
 settings-model-openminded = Aufgeschlossen
@@ -50,24 +32,12 @@ settings-model-judge = Prüfer
 settings-model-image = Fallback
 settings-model-image_small = Bild Klein
 settings-model-image_big = Bild Groß
-settings-model-status-title = Aktuelle Modelle:
 settings-model-not-set = (nicht festgelegt)
 settings-model-admin-only = Nur der Bot-Admin kann Modelle ändern.
 settings-model-updated = „{$model}“ verwendet jetzt „{$deployment}“ in allen Chats.
 
-settings-debug-admin-only = Nur der Bot-Admin kann den Debug-Modus ändern.
-settings-debug-current = Aktueller Debug-Modus: {$value}
-settings-debug-updated = Debug-Modus für diesen Chat: {$value}.
-
 settings-error-unknown-configuration = Diese Einstellung kenne ich nicht.
 settings-error-debug-reasoning-admin-only = Nur der Bot-Admin kann Debug-Modus und Denkaufwand ändern.
-settings-error-unknown-debug = Diese Debug-Option kenne ich nicht.
-settings-error-unknown-reasoning = Diese Stufe für den Denkaufwand kenne ich nicht.
-settings-choose-debug-mode = Wert für „{$setting}“ auswählen:
-settings-choose-deployment = Für welches Modell soll „{$setting}“ geändert werden?
-settings-debug-set = „{$setting}“ ist jetzt „{$value}“.
-settings-choose-reasoning = „{$setting}“ für „{$deployment}“ auswählen:
-settings-reasoning-set = „{$setting}“ für „{$deployment}“ ist jetzt „{$value}“.
 
 settings-trolling-description = Bei jedem eingestellten Intervall erstelle ich eine Trolling-Antwort und sende sie nur nach bestandener Qualitätsprüfung.
 settings-trolling-disabled = Trolling ist in diesem Chat aus.
@@ -148,3 +118,14 @@ configure-progress = Fortschrittsmeldungen
 configure-router = Intelligente Antworten (Relevanzprüfung und Modellauswahl)
 settings-model-router = Router
 banish-confirmation = Automatische Antworten sind in diesem Thema oder Chat verbannt. Direkte Anfragen funktionieren weiterhin.
+
+help-message =
+    /settings öffnen
+    /banish schaltet proaktive Antworten in diesem Thread ab
+
+    Letzte /tasks ansehen
+    Mit /schedule geplante Nachrichten ansehen
+    Deine /usage und Limits ansehen
+
+    /calendar des Chats konfigurieren
+    /emoji konfigurieren

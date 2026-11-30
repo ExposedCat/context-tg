@@ -103,7 +103,7 @@ function getPrimaryDeploymentName(size: ImageSize): string {
   ).deploymentName;
 }
 
-export function isConfigured(size: ImageSize = "small"): boolean {
+function isConfigured(size: ImageSize = "small"): boolean {
   return Boolean(
     APP_ENV.LLM_BASE_URL &&
       getPrimaryDeploymentName(size) &&
@@ -111,7 +111,7 @@ export function isConfigured(size: ImageSize = "small"): boolean {
   );
 }
 
-export function isAlternateConfigured(): boolean {
+function isAlternateConfigured(): boolean {
   return Boolean(
     APP_ENV.LLM_BASE_URL &&
       APP_ENV.LLM_API_KEY &&

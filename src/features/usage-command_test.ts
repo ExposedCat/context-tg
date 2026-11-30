@@ -121,6 +121,7 @@ test("addressed usage adjustments respond with or without command entities and p
       receiver_user_id: 1,
     });
     deepStrictEqual(calls[0].payload.reply_parameters, {
+      message_id: 0,
       ephemeral_message_id: 17,
     });
 
