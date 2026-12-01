@@ -58,7 +58,7 @@ ${identity}
         MEMORY_RULE,
         "Write only the final reply in the language of the message you answer. Use one short, casual sentence, two at most. Skip lists, tables, disclaimers, joke explanations, em dashes, and question-and-answer punchlines.",
       ],
-      false,
+      { richFormatting: false, tools },
     ),
   ]);
 }

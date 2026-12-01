@@ -20,8 +20,6 @@ export const tools = [
   "read_image",
   "read_youtube_video",
   "generate_image",
-  "like",
-  "ignore",
 ] satisfies ToolName[];
 
 export function buildInstructions(_chatId: number): string {
@@ -36,7 +34,7 @@ export function buildInstructions(_chatId: number): string {
 ${identity}
 - In guest mode, the available conversation context is the current message, attachments, reply context, and supplied continuation history.
 </role>`,
-    buildRespondingInstructions(CONVERSATION_RULES),
+    buildRespondingInstructions(CONVERSATION_RULES, { tools }),
   ]);
 }
 

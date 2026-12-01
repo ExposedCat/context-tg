@@ -2730,7 +2730,9 @@ async function handleChatRequest(
       message.message_id,
       SLOW_RESPONSE_REACTION_DELAY_MS,
     );
-    toolContext.likeMessage = reactions.like;
+    if (agentTools.includes("like")) {
+      toolContext.likeMessage = reactions.like;
+    }
     if (agentTools.includes("stop_pending_threads")) {
       toolContext.stopPendingThreads = async () => {
         const [stopped] = await Promise.all([
@@ -3291,12 +3293,6 @@ async function handleGuestChatRequest(
     const responseId = getThreadResponseId(thread);
     const agentTools = guestAgent.tools;
     const toolContext = getLlmToolContext(chatId, message);
-    const reactions = createMessageReactionTracker(
-      ctx.api,
-      chatId,
-      message.message_id,
-    );
-    toolContext.likeMessage = reactions.like;
     const request = responseId
       ? await buildLlmRequestInputs(
           ctx,
@@ -3341,19 +3337,6 @@ async function handleGuestChatRequest(
     );
 
     let delivery: GuestResponseDelivery;
-
-    if (llmResponse.ignored) {
-      await reactions.acknowledge();
-      await saveGuestChatResponseThread(
-        ctx,
-        chatId,
-        message,
-        threadId,
-        llmResponse,
-        { sentMessages: [], responseReferences: [] },
-      );
-      return;
-    }
 
     try {
       delivery = await sendGuestLlmResponse(ctx, message, llmResponse);

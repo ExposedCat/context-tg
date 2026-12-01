@@ -78,6 +78,14 @@ test("agents receive formatting and memory guidance for their capabilities", () 
       );
     }
     strictEqual(instructions.includes("<memory>"), agent.id !== "guest");
+    strictEqual(
+      respondingSection.includes("When the like tool is available"),
+      agent.id !== "guest",
+    );
+    strictEqual(
+      respondingSection.includes("When the ignore tool is available"),
+      agent.id !== "guest",
+    );
     ok(
       instructions.includes(
         "Current chat participants went PEGI18 verification",

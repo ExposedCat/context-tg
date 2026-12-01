@@ -58,11 +58,14 @@ export function buildInstructions(
 ${identity}
 </role>`,
     buildConflictInstructions(),
-    buildRespondingInstructions([
-      "A message containing only your name usually summons you to weigh in on the recent discussion. Read relevant messages when you need context or are asked to summarize a discussion. Quote or recite messages only when asked.",
-      MEMORY_RULE,
-      ...CONVERSATION_RULES,
-    ]),
+    buildRespondingInstructions(
+      [
+        "A message containing only your name usually summons you to weigh in on the recent discussion. Read relevant messages when you need context or are asked to summarize a discussion. Quote or recite messages only when asked.",
+        MEMORY_RULE,
+        ...CONVERSATION_RULES,
+      ],
+      { tools },
+    ),
   ]);
 }
 

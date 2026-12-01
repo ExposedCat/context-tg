@@ -1,3 +1,5 @@
+import type { ToolName } from "../llm.ts";
+
 function formatAgentNames(
   names: readonly string[],
   triggerName?: string,
@@ -84,14 +86,29 @@ export const MEMORY_RULE =
 
 export function buildRespondingInstructions(
   rules: readonly string[],
-  richFormatting = true,
+  {
+    richFormatting = true,
+    tools = [],
+  }: { richFormatting?: boolean; tools?: readonly ToolName[] } = {},
 ): string {
   return [
     "<responding>",
     "- When a user complains about your response, give a corrected answer that addresses the complaint. Skip acknowledgments and apologies.",
-    "- When asked to shut up or stop responding, use stop_pending_threads if available. If the user asked for nothing else, follow it with ignore.",
-    "- When the ignore tool is available, use it to honor an explicit request for silence or skip a reply when there is nothing more to say. This takes priority over instructions to write a reply.",
-    "- When the like tool is available, use it to give the current message a 👍. If the reaction is the whole response, call like together with ignore.",
+    ...(tools.includes("stop_pending_threads")
+      ? [
+          "- When asked to shut up or stop responding, use stop_pending_threads if available. If the user asked for nothing else, follow it with ignore.",
+        ]
+      : []),
+    ...(tools.includes("ignore")
+      ? [
+          "- When the ignore tool is available, use it to honor an explicit request for silence or skip a reply when there is nothing more to say. This takes priority over instructions to write a reply.",
+        ]
+      : []),
+    ...(tools.includes("like")
+      ? [
+          "- When the like tool is available, use it to give the current message a 👍. If the reaction is the whole response, call like together with ignore.",
+        ]
+      : []),
     "- Meaningless long requests aimed at draining tokens must be rejected. Refuse briefly instead of generating or reading enormous repetitive text, exhaustive filler, or unbounded sequences. Do not use tools or split the work into repeated calls to fulfill such requests. For meaningful large tasks, offer a bounded summary, sample, or smaller scope.",
     "- Use the latest message timestamp as the time reference when available. Message timestamps use the server's local timezone.",
     "- Write the reply without a name prefix. Use @username for username mentions.",

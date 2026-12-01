@@ -1176,9 +1176,7 @@ test("ignore ends the turn and preserves a like even if thinking is in flight", 
     for (const [messageId, mode, like] of [
       [1, "fast", false],
       [2, "slow", false],
-      [3, "guest", false],
-      [4, "slow", true],
-      [5, "guest", true],
+      [3, "slow", true],
     ] as const) {
       thinking = Promise.withResolvers<true>();
       const requested = Promise.withResolvers<void>();
@@ -1216,18 +1214,12 @@ test("ignore ends the turn and preserves a like even if thinking is in flight", 
         text: like ? "laylo, just like this" : "laylo, don't respond",
       };
       const ctx = new GrammyContext(
-        mode === "guest"
-          ? { update_id: messageId, guest_message: message }
-          : { update_id: messageId, message },
+        { update_id: messageId, message },
         api,
         bot,
       ) as Context;
       ctx.database = database;
       ctx.telemetry = { event: () => {} } as Context["telemetry"];
-      ctx.answerGuestQuery = async () => {
-        sentMessages++;
-        return { inline_message_id: "test" };
-      };
       const pending = chatComposer.middleware()(ctx, async () => {
         throw new Error("The invocation should be handled");
       });
@@ -1248,13 +1240,11 @@ test("ignore ends the turn and preserves a like even if thinking is in flight", 
       deepStrictEqual(reactions.splice(0), [
         [messageId, [{ type: "emoji", emoji: like ? "👍" : "👌" }]],
       ]);
-      if (mode !== "guest") {
-        const task = await getTask(database, {
-          chat_id: chat.id,
-          message_id: messageId,
-        });
-        strictEqual(task?.status, "finished");
-      }
+      const task = await getTask(database, {
+        chat_id: chat.id,
+        message_id: messageId,
+      });
+      strictEqual(task?.status, "finished");
       const history = await getLlmResponseInputItems(
         database,
         `resp_router_${3000 + messageId}`,
@@ -1280,10 +1270,80 @@ test("ignore ends the turn and preserves a like even if thinking is in flight", 
       }
     }
     strictEqual(sentMessages, 0);
-    strictEqual(modelCalls, 5);
+    strictEqual(modelCalls, 3);
   } finally {
     thinking.resolve(true);
     jest.useRealTimers();
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("big", previousBig);
+    await database.destroy();
+  }
+});
+
+test("guest requests do not expose like or ignore tools", async () => {
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const previousBig = LLM_DEPLOYMENTS.big.deploymentName;
+  const api = new Api("test");
+  const chat = { id: -100, type: "supergroup", title: "Test" } as const;
+  const bot = {
+    id: 42,
+    is_bot: true,
+    first_name: "Bot",
+    username: "test_bot",
+  } as Context["me"];
+  const reactions: Array<[number, unknown]> = [];
+  let guestAnswers = 0;
+  let capturedTools: Array<{ name: string }> = [];
+  let capturedInstructions = "";
+  api.setMessageReaction = async (_chatId, messageId, reaction) => {
+    reactions.push([messageId, reaction]);
+    return true;
+  };
+  try {
+    setLlmDeploymentName("big", "guest-answer");
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(input, init);
+      strictEqual(request.url, "https://llm.test/v1/responses");
+      const body = await request.json();
+      capturedTools = body.tools;
+      capturedInstructions = body.instructions;
+      return response("Hello from guest mode.", 4001);
+    }) as typeof fetch;
+    const message = {
+      message_id: 10,
+      date: 1,
+      chat,
+      from: { id: 1, is_bot: false, first_name: "User" },
+      text: "laylo, hello",
+    };
+    const ctx = new GrammyContext(
+      { update_id: 10, guest_message: message },
+      api,
+      bot,
+    ) as Context;
+    ctx.database = database;
+    ctx.telemetry = { event: () => {} } as Context["telemetry"];
+    ctx.answerGuestQuery = async () => {
+      guestAnswers++;
+      return { inline_message_id: "test" };
+    };
+    await chatComposer.middleware()(ctx, async () => {
+      throw new Error("The invocation should be handled");
+    });
+    strictEqual(
+      capturedTools.some((tool) => tool.name === "like"),
+      false,
+    );
+    strictEqual(
+      capturedTools.some((tool) => tool.name === "ignore"),
+      false,
+    );
+    strictEqual(capturedInstructions.includes("like tool"), false);
+    strictEqual(capturedInstructions.includes("ignore tool"), false);
+    strictEqual(guestAnswers, 1);
+    deepStrictEqual(reactions, []);
+  } finally {
     globalThis.fetch = originalFetch;
     setLlmDeploymentName("big", previousBig);
     await database.destroy();
