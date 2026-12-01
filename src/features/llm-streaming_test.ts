@@ -948,12 +948,24 @@ test("canceling an already-started task closes an idle stream without retries or
   }
 });
 
-test("a dropped stream after partial tool arguments is never retried or executed", async () => {
+async function settleMicrotasks() {
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+}
+
+test("a dropped stream after partial tool arguments is retried without executing them", async () => {
   setLlmDeploymentName("big", "stream-test");
   const originalFetch = globalThis.fetch;
   let requests = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
     requests++;
+    const body = JSON.parse(String(init?.body));
+    ok(body.input.every((item: { id?: string }) => item.id !== "fc_drop"));
+    if (requests === 3) {
+      return sse([
+        created,
+        { type: "response.completed", response: response("resp_retried") },
+      ]);
+    }
     return sse([
       created,
       {
@@ -964,27 +976,86 @@ test("a dropped stream after partial tool arguments is never retried or executed
       },
     ]);
   }) as unknown as typeof fetch;
+  jest.useFakeTimers();
   try {
-    await rejects(
-      () =>
-        requestLlm(
-          "Work",
-          ["set_reply_message_id"],
-          undefined,
-          {
-            chargeCredits: () => {
-              throw new Error("Partial tools must not execute");
-            },
-          },
-          "Be brief.",
-        ),
-      (error) =>
-        error instanceof LlmRequestError &&
-        error.kind === "stream_interrupted" &&
-        Boolean(error.lastResponseId),
+    const pending = requestLlm(
+      "Work",
+      ["set_reply_message_id"],
+      undefined,
+      {
+        chargeCredits: () => {
+          throw new Error("Partial tools must not execute");
+        },
+      },
+      "Be brief.",
     );
+    await settleMicrotasks();
     strictEqual(requests, 1);
+    jest.advanceTimersByTime(1000);
+    await settleMicrotasks();
+    strictEqual(requests, 2);
+    jest.advanceTimersByTime(5000);
+    const result = await pending;
+    strictEqual(result.response, "Hello!");
+    strictEqual(requests, 3);
   } finally {
+    jest.useRealTimers();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a provider outage mid-stream is retried after 1, 5 and 10 seconds before failing", async () => {
+  setLlmDeploymentName("big", "stream-test");
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return sse([
+      created,
+      delta,
+      {
+        error: {
+          type: "service_unavailable_error",
+          code: "service_unavailable_error",
+          message: "Service Unavailable",
+          param: null,
+        },
+      },
+    ]);
+  }) as unknown as typeof fetch;
+  jest.useFakeTimers();
+  try {
+    let settled = false;
+    const pending = requestLlm("Work", [], undefined, {}, "Be brief.");
+    void pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await settleMicrotasks();
+    strictEqual(requests, 1);
+    for (const [index, delayMs] of [1000, 5000, 10_000].entries()) {
+      jest.advanceTimersByTime(delayMs - 1);
+      await settleMicrotasks();
+      strictEqual(requests, index + 1);
+      strictEqual(settled, false);
+      jest.advanceTimersByTime(1);
+      await settleMicrotasks();
+      strictEqual(requests, index + 2);
+    }
+    await rejects(pending, (error) => {
+      ok(error instanceof LlmRequestError);
+      strictEqual(error.kind, "stream_failed");
+      strictEqual(error.code, "service_unavailable_error");
+      ok(error.lastResponseId);
+      return true;
+    });
+    strictEqual(requests, 4);
+  } finally {
+    jest.useRealTimers();
     globalThis.fetch = originalFetch;
   }
 });

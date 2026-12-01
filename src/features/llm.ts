@@ -291,6 +291,17 @@ const LLM_TRANSPORT_RETRY_DELAY_MS = 1000;
 const LLM_TRANSPORT_MAX_RETRY_DELAY_MS = 4000;
 const LLM_RATE_LIMIT_RETRY_DELAY_MS = 3000;
 const LLM_RATE_LIMIT_MAX_RETRIES = 5;
+// Waits before each new attempt after a stream breaks mid-response.
+const LLM_STREAM_RETRY_DELAYS_MS = [1000, 5000, 10_000] as const;
+const TRANSIENT_STREAM_ERROR_CODES = new Set([
+  "api_error",
+  "internal_server_error",
+  "overloaded_error",
+  "server_error",
+  "server_is_overloaded",
+  "service_unavailable",
+  "service_unavailable_error",
+]);
 const RETRIABLE_EMPTY_RESPONSE_DETAILS = new Set([
   "empty response",
   "missing output",
@@ -576,8 +587,8 @@ async function createModelResponseAttempt(
     if (receivedEvent) {
       logError("Model stream ended early", { cause: error });
       // The SDK throws APIError for provider errors sent over SSE, even
-      // though the HTTP request succeeded. Preserve that diagnosis while
-      // still stopping without replaying an already-started stream.
+      // though the HTTP request succeeded. Preserve that diagnosis so the
+      // caller can decide whether the failure is worth another attempt.
       if (
         error instanceof OpenAI.APIError &&
         !(error instanceof OpenAI.APIConnectionError)
@@ -593,7 +604,7 @@ async function createModelResponseAttempt(
       }
       throw new LlmRequestError(
         "Response stream interrupted",
-        "The model connection ended before the response completed. The request was stopped without retrying.",
+        "The model connection ended before the response completed.",
         "stream_interrupted",
       );
     }
@@ -1183,6 +1194,8 @@ const llmErrorLabels = new Map<string, string>([
   ["slow_down", "Temporarily throttled"],
   ["server_is_overloaded", "Model overloaded"],
   ["server_error", "Provider error"],
+  ["service_unavailable", "Provider unavailable"],
+  ["service_unavailable_error", "Provider unavailable"],
   ["invalid_api_key", "API authentication failed"],
   ["deploymentnotfound", "Model unavailable"],
   ["model_not_found", "Model unavailable"],
@@ -1275,6 +1288,26 @@ function findLlmErrorLabel(error: unknown): string | undefined {
     if (httpStatus >= 500 && httpStatus <= 599) return "Provider error";
   }
   return connectionFailed ? "Connection failed" : undefined;
+}
+
+function createAgentStopError(): LlmRequestError {
+  return new LlmRequestError(
+    AGENT_STOP_REASON.message,
+    AGENT_STOP_REASON.message,
+    "stream_interrupted",
+  );
+}
+
+// A stream that breaks after it started is safe to request again: partial
+// output is never recorded, and tools only run after a completed response.
+function isTransientStreamFailure(error: unknown): boolean {
+  if (!(error instanceof LlmRequestError)) return false;
+  if (error.kind === "stream_interrupted") return true;
+  return (
+    error.kind === "stream_failed" &&
+    (TRANSIENT_STREAM_ERROR_CODES.has(error.code.toLowerCase()) ||
+      isRateLimitError(error))
+  );
 }
 
 export function getLlmErrorLabel(error: unknown): string {
@@ -2088,6 +2121,7 @@ async function createLlmResponseWithRetries(
   let retryAttempts = 0;
   let emptyResponseRetries = 0;
   let rateLimitRetries = 0;
+  let streamRetries = 0;
   let corruptedImageRemovalCount = 0;
 
   while (true) {
@@ -2267,13 +2301,29 @@ async function createLlmResponseWithRetries(
     } catch (cause) {
       const stoppedByAgent = options.signal?.reason === AGENT_STOP_REASON;
       if (!stoppedByAgent) throwIfAborted(options.signal);
-      const error = stoppedByAgent
-        ? new LlmRequestError(
-            AGENT_STOP_REASON.message,
-            AGENT_STOP_REASON.message,
-            "stream_interrupted",
-          )
-        : cause;
+      let error = stoppedByAgent ? createAgentStopError() : cause;
+      if (
+        !stoppedByAgent &&
+        streamRetries < LLM_STREAM_RETRY_DELAYS_MS.length &&
+        isTransientStreamFailure(error)
+      ) {
+        const delayMs = LLM_STREAM_RETRY_DELAYS_MS[streamRetries];
+        streamRetries += 1;
+        logError("Retrying broken model stream", {
+          attempt: streamRetries,
+          delayMs,
+          responseId: currentResponseId,
+          error,
+        });
+        try {
+          await delay(delayMs, options.signal);
+          continue;
+        } catch (delayError) {
+          // A stop during the wait still saves a checkpoint for /resume.
+          if (options.signal?.reason !== AGENT_STOP_REASON) throw delayError;
+          error = createAgentStopError();
+        }
+      }
       if (
         error instanceof LlmRequestError &&
         (error.kind === "stream_interrupted" ||

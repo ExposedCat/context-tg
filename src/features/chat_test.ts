@@ -1668,6 +1668,18 @@ test("model failures prefer specific codes and omit raw diagnostics", () => {
       "Secure connection failed",
       true,
     ],
+    [
+      new Error("Model stream failed", {
+        cause: {
+          error: {
+            type: "service_unavailable_error",
+            code: "service_unavailable_error",
+          },
+        },
+      }),
+      "Provider unavailable",
+      true,
+    ],
     [new Error("Internal diagnostics"), "Unexpected error", true],
   ] as const) {
     strictEqual(

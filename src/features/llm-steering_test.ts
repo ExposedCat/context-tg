@@ -18,9 +18,7 @@ for (const [key, value] of Object.entries({
 }))
   Bun.env[key] = value;
 
-const { requestLlm, createLlmSteeringInput, LlmRequestError } = await import(
-  "./llm.ts"
-);
+const { requestLlm, createLlmSteeringInput } = await import("./llm.ts");
 const { LlmSteering } = await import("./llm-steering.ts");
 const { APP_ENV } = await import("./env.ts");
 const { setLlmDeploymentName } = await import("./llm-deployments.ts");
@@ -392,13 +390,24 @@ test("unsupported native steering falls back to the next model call without losi
   }
 });
 
-test("a disconnect after acceptance saves the original work and uncommitted update for explicit resume", async () => {
+test("a disconnect after acceptance saves the original work and resends the uncommitted update", async () => {
   const steering = new LlmSteering();
   let creates = 0;
+  let retryPacket: Packet | undefined;
+  let steeredRetry = false;
   const f = await fixture((ws, packet) => {
     if (packet.type === "response.create") {
       creates++;
-      start(ws, "disconnect");
+      if (creates > 1) retryPacket = packet;
+      start(ws, creates > 1 ? "retry" : "disconnect");
+    } else if (creates > 1) {
+      steeredRetry = JSON.stringify(packet.input).includes(
+        "Uncommitted update",
+      );
+      send(ws, { type: "response.steer.accepted", steer: { id: "kept" } });
+      finish(ws, result("retry", "Saved work again"));
+      start(ws, "retry2");
+      finish(ws, result("retry2", "Recovered answer"));
     } else {
       send(ws, { type: "response.steer.accepted", steer: { id: "lost" } });
       finish(ws, result("disconnect", "Saved work"));
@@ -406,29 +415,27 @@ test("a disconnect after acceptance saves the original work and uncommitted upda
     }
   });
   try {
-    await rejects(
-      () =>
-        requestLlm(
-          "Original",
-          [],
-          undefined,
-          {
-            database: f.database,
-            steering,
-            onStreamEvent(event) {
-              if (event.type === "response.created")
-                enqueue(steering, "Uncommitted update");
-            },
-          },
-          "Stable system prompt",
-        ),
-      (asyncError) => {
-        ok(asyncError instanceof LlmRequestError);
-        strictEqual(asyncError.kind, "stream_interrupted");
-        ok(asyncError.lastResponseId);
-        return true;
+    const answer = await requestLlm(
+      "Original",
+      [],
+      undefined,
+      {
+        database: f.database,
+        steering,
+        onStreamEvent(event) {
+          if (event.type === "response.created" && creates === 1)
+            enqueue(steering, "Uncommitted update");
+        },
       },
+      "Stable system prompt",
     );
+    strictEqual(answer.response, "Recovered answer");
+    strictEqual(creates, 2);
+    // The retry replays finished work once and steers the pending update once.
+    const retryInput = JSON.stringify(retryPacket?.input);
+    ok(retryInput.includes("Original") && retryInput.includes("Saved work"));
+    ok(!retryInput.includes("Uncommitted update"));
+    ok(steeredRetry);
     const rows = await f.database
       .selectFrom("llm_chat_responses")
       .select("messages")
@@ -440,7 +447,6 @@ test("a disconnect after acceptance saves the original work and uncommitted upda
           row.messages.includes("Uncommitted update"),
       ),
     );
-    strictEqual(creates, 1);
   } finally {
     await f.close();
   }
