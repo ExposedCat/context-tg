@@ -452,7 +452,7 @@ test("a disconnect after acceptance saves the original work and resends the unco
   }
 });
 
-test("native steering compacts between generations and saves the returned window for replay", async () => {
+test("native steering compacts prior history before the new turn and retains pre-compaction messages", async () => {
   const threshold = APP_ENV.LLM_COMPACT_THRESHOLD;
   let creates = 0;
   let compactions = 0;
@@ -464,14 +464,19 @@ test("native steering compacts between generations and saves the returned window
       start(ws, `compact${creates}`);
       if (creates === 2) {
         ok(packet.input);
-        ok(packet.input[0].type === "compaction");
-        strictEqual(packet.input[0].encrypted_content, "opaque-window");
+        strictEqual(packet.input[0].type, "message");
+        strictEqual(packet.input[0].role, "user");
+        strictEqual(packet.input[1].type, "compaction");
+        strictEqual(packet.input[1].encrypted_content, "opaque-window");
+        strictEqual(packet.input[2].type, "message");
+        strictEqual(packet.input[2].role, "user");
+        ok(JSON.stringify(packet.input[2]).includes("Follow-up"));
       }
       finish(
         ws,
         result(
           `compact${creates}`,
-          creates === 1 ? "Prior work ".repeat(30) : "Compacted answer",
+          creates === 1 ? "Prior work ".repeat(60) : "Compacted answer",
         ),
       );
     },
@@ -481,12 +486,17 @@ test("native steering compacts between generations and saves the returned window
       const body = (await request.json()) as Packet;
       strictEqual(body.instructions, "Stable system prompt");
       ok(JSON.stringify(body.input).includes("Prior work"));
-      ok(JSON.stringify(body.input).includes("Follow-up"));
+      ok(!JSON.stringify(body.input).includes("Follow-up"));
       return Response.json({
         id: "cmp1",
         object: "response.compaction",
         created_at: 1,
         output: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Original" }],
+          },
           {
             type: "compaction",
             id: "cmpitem",
@@ -520,8 +530,156 @@ test("native steering compacts between generations and saves the returned window
       f.database,
       next.response_id,
     );
-    strictEqual(history?.[0].type, "compaction");
+    strictEqual(history?.[0].type, "message");
+    strictEqual(history?.[1].type, "compaction");
+    strictEqual(history?.[2].type, "message");
+    ok(JSON.stringify(history?.[2]).includes("Follow-up"));
     ok(!JSON.stringify(history).includes("Prior work"));
+  } finally {
+    Object.assign(APP_ENV, { LLM_COMPACT_THRESHOLD: threshold });
+    await f.close();
+  }
+});
+
+test("native steering does not trigger compaction from base64 image payloads", async () => {
+  const threshold = APP_ENV.LLM_COMPACT_THRESHOLD;
+  let compactions = 0;
+  const f = await fixture(
+    (ws, packet) => {
+      strictEqual(packet.type, "response.create");
+      start(ws, "photo");
+      finish(ws, result("photo", "Edited"));
+    },
+    async () => {
+      compactions++;
+      return Response.json({ output: [] });
+    },
+  );
+  try {
+    Object.assign(APP_ENV, { LLM_COMPACT_THRESHOLD: 100_000 });
+    const largeImage = `data:image/jpeg;base64,${"A".repeat(300_000)}`;
+    const first = await requestLlm(
+      { text: "Edit this photo", images: [{ image_url: largeImage }] },
+      [],
+      undefined,
+      { database: f.database, steering: new LlmSteering() },
+      "Stable system prompt",
+    );
+    const second = await requestLlm(
+      {
+        text: "Make it New Year instead",
+        images: [
+          { image_url: `data:image/jpeg;base64,${"B".repeat(500_000)}` },
+        ],
+      },
+      [],
+      first.response_id,
+      { database: f.database, steering: new LlmSteering() },
+      "Stable system prompt",
+    );
+    strictEqual(second.response, "Edited");
+    strictEqual(compactions, 0);
+  } finally {
+    Object.assign(APP_ENV, { LLM_COMPACT_THRESHOLD: threshold });
+    await f.close();
+  }
+});
+
+test("native steering compacts only completed prefix during a tool loop and keeps pending call and output after compaction", async () => {
+  const threshold = APP_ENV.LLM_COMPACT_THRESHOLD;
+  let creates = 0;
+  let compactions = 0;
+  const f = await fixture(
+    (ws, packet) => {
+      strictEqual(packet.type, "response.create");
+      creates++;
+      start(ws, `tool${creates}`);
+      if (creates === 1) {
+        finish(ws, {
+          ...result("tool1", "", [
+            {
+              type: "reasoning",
+              id: "rs_1",
+              encrypted_content: "enc1",
+              summary: [],
+            },
+            {
+              type: "function_call",
+              id: "fc_1",
+              call_id: "call_1",
+              name: "set_reply_message_id",
+              arguments: '{"message_id":1}',
+              status: "completed",
+            },
+          ]),
+          usage: { input_tokens: 500, output_tokens: 20, total_tokens: 520 },
+        });
+        return;
+      }
+      if (creates === 2) {
+        finish(ws, {
+          ...result("tool2", "", [
+            {
+              type: "reasoning",
+              id: "rs_2",
+              encrypted_content: "enc2",
+              summary: [],
+            },
+            {
+              type: "function_call",
+              id: "fc_2",
+              call_id: "call_2",
+              name: "set_reply_message_id",
+              arguments: '{"message_id":2}',
+              status: "completed",
+            },
+          ]),
+          usage: { input_tokens: 2600, output_tokens: 20, total_tokens: 2620 },
+        });
+        return;
+      }
+      ok(packet.input);
+      strictEqual(packet.input[0].type, "compaction");
+      strictEqual(packet.input[1].type, "reasoning");
+      strictEqual(packet.input[2].type, "function_call");
+      strictEqual(packet.input[2].call_id, "call_2");
+      strictEqual(packet.input[3].type, "function_call_output");
+      strictEqual(packet.input[3].call_id, "call_2");
+      finish(ws, result("tool3", "Finished after tool compaction"));
+    },
+    async (request) => {
+      ok(request.url.endsWith("/responses/compact"));
+      compactions++;
+      const body = (await request.json()) as Packet;
+      ok(JSON.stringify(body.input).includes("call_1"));
+      ok(!JSON.stringify(body.input).includes("call_2"));
+      return Response.json({
+        id: "cmp_tool",
+        object: "response.compaction",
+        created_at: 1,
+        output: [
+          {
+            type: "compaction",
+            id: "cmp_tool_item",
+            encrypted_content: "opaque-tool-window",
+          },
+        ],
+        usage: { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 },
+      });
+    },
+  );
+  try {
+    Object.assign(APP_ENV, { LLM_COMPACT_THRESHOLD: 2500 });
+    const response = await requestLlm(
+      "Work through two tool steps",
+      ["set_reply_message_id"],
+      undefined,
+      { database: f.database, steering: new LlmSteering() },
+      "Stable system prompt",
+    );
+    strictEqual(response.response, "Finished after tool compaction");
+    strictEqual(response.replyMessageId, 2);
+    strictEqual(compactions, 1);
   } finally {
     Object.assign(APP_ENV, { LLM_COMPACT_THRESHOLD: threshold });
     await f.close();

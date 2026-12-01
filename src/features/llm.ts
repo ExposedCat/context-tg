@@ -1961,6 +1961,124 @@ function getReplayableOutputItems(response: ApiResponse): ResponseInputItem[] {
   return inputItems;
 }
 
+const ESTIMATED_IMAGE_TOKENS = 1_500;
+const ESTIMATED_ENCRYPTED_CHARS_PER_TOKEN = 8;
+
+function estimateContentPartTokens(part: unknown): number {
+  if (!isRecord(part)) {
+    return typeof part === "string" ? countTextTokens(part) : 0;
+  }
+  if (part.type === "input_image") {
+    return ESTIMATED_IMAGE_TOKENS;
+  }
+  if (
+    (part.type === "input_text" || part.type === "output_text") &&
+    typeof part.text === "string"
+  ) {
+    return countTextTokens(part.text);
+  }
+  if (part.type === "refusal" && typeof part.refusal === "string") {
+    return countTextTokens(part.refusal);
+  }
+  return countTextTokens(JSON.stringify(part));
+}
+
+function estimateInputItemTokens(item: ResponseInputItem): number {
+  if (item.type === "message") {
+    if (typeof item.content === "string") {
+      return countTextTokens(item.content);
+    }
+    if (Array.isArray(item.content)) {
+      return item.content.reduce(
+        (total, part) => total + estimateContentPartTokens(part),
+        0,
+      );
+    }
+    return 0;
+  }
+  if (item.type === "function_call") {
+    return countTextTokens(item.name) + countTextTokens(item.arguments);
+  }
+  if (item.type === "function_call_output") {
+    if (typeof item.output === "string") {
+      return countTextTokens(item.output);
+    }
+    if (Array.isArray(item.output)) {
+      return item.output.reduce(
+        (total, part) => total + estimateContentPartTokens(part),
+        0,
+      );
+    }
+    return 0;
+  }
+  if (item.type === "reasoning") {
+    const summaryTokens = Array.isArray(item.summary)
+      ? item.summary.reduce(
+          (total, part) =>
+            total +
+            (typeof part.text === "string" ? countTextTokens(part.text) : 0),
+          0,
+        )
+      : 0;
+    const encryptedTokens =
+      typeof item.encrypted_content === "string"
+        ? Math.ceil(
+            item.encrypted_content.length / ESTIMATED_ENCRYPTED_CHARS_PER_TOKEN,
+          )
+        : 0;
+    return summaryTokens + encryptedTokens;
+  }
+  if (item.type === "compaction") {
+    return typeof item.encrypted_content === "string"
+      ? Math.ceil(
+          item.encrypted_content.length / ESTIMATED_ENCRYPTED_CHARS_PER_TOKEN,
+        )
+      : 0;
+  }
+  return countTextTokens(JSON.stringify(item));
+}
+
+function estimateInputTokens(items: ResponseInputItem[]): number {
+  return items.reduce(
+    (total, item) => total + estimateInputItemTokens(item),
+    0,
+  );
+}
+
+function splitCompactableHistory(inputItems: ResponseInputItem[]): {
+  compactable: ResponseInputItem[];
+  preserved: ResponseInputItem[];
+} {
+  const resolvedCallIds = new Set<string>();
+  for (const item of inputItems) {
+    if (item.type === "function_call_output") {
+      resolvedCallIds.add(item.call_id);
+    }
+  }
+  let splitIndex = inputItems.findIndex(
+    (item) =>
+      item.type === "function_call" && !resolvedCallIds.has(item.call_id),
+  );
+  if (splitIndex < 0) {
+    return { compactable: inputItems, preserved: [] };
+  }
+  while (splitIndex > 0) {
+    const previous = inputItems[splitIndex - 1];
+    if (
+      previous.type === "reasoning" ||
+      (previous.type === "message" && previous.role === "assistant")
+    ) {
+      splitIndex -= 1;
+      continue;
+    }
+    break;
+  }
+  return {
+    compactable: inputItems.slice(0, splitIndex),
+    preserved: inputItems.slice(splitIndex),
+  };
+}
+
 function pruneCompactedInput(
   inputItems: ResponseInputItem[],
 ): ResponseInputItem[] {
@@ -1971,9 +2089,7 @@ function pruneCompactedInput(
 function preparePreviousResponseInput(
   inputItems: ResponseInputItem[],
 ): ResponseInputItem[] {
-  return closePendingToolCalls(
-    pruneCompactedInput(inputItems).flatMap(clearStaleToolLimitNotice),
-  );
+  return closePendingToolCalls(inputItems.flatMap(clearStaleToolLimitNotice));
 }
 
 // The tool allowance belongs to one response. Replayed wrap-up notices from an
@@ -2014,11 +2130,13 @@ async function recordResponse(
   const output = terminalOutputs
     ? [...replay.filter((item) => item.type !== "message"), ...terminalOutputs]
     : replay;
-  const inputItems = pruneCompactedInput([
-    ...state.inputItems,
-    ...input,
-    ...output,
-  ]);
+  const combinedInput = [...state.inputItems, ...input, ...output];
+  // In-band compaction returns a compaction item in response.output that
+  // supersedes all prior history. Standalone /responses/compact returns
+  // retained user/developer items before its compaction item, which must stay.
+  const inputItems = output.some((item) => item.type === "compaction")
+    ? pruneCompactedInput(combinedInput)
+    : combinedInput;
 
   state.inputItems = inputItems;
   state.lastResponseId = responseId;
@@ -2123,6 +2241,7 @@ async function createLlmResponseWithRetries(
   let rateLimitRetries = 0;
   let streamRetries = 0;
   let corruptedImageRemovalCount = 0;
+  let compactedThisStep = false;
 
   while (true) {
     throwIfAborted(options.signal);
@@ -2136,9 +2255,12 @@ async function createLlmResponseWithRetries(
       options.steering?.close();
     }
     try {
-      // Native steering cannot use automatic compaction. Compact between
-      // generations and retain the opaque window in the normal local history.
+      // Native steering cannot use automatic compaction. Compact prior history
+      // before sending the new input so the request never ends on a compaction
+      // item (which is generated without tools).
       if (
+        !compactedThisStep &&
+        !creditWrapUp &&
         APP_ENV.LLM_STREAMING &&
         usesNativeSteering(
           getConfiguredDeploymentName(model),
@@ -2146,31 +2268,33 @@ async function createLlmResponseWithRetries(
         ) &&
         state.inputItems.length > 0 &&
         (state.contextTokens ??
-          countTextTokens(JSON.stringify(state.inputItems)) +
+          estimateInputTokens(state.inputItems) +
             countTextTokens(instructions)) +
-          countTextTokens(JSON.stringify(currentInput)) >=
+          estimateInputTokens(currentInput) >=
           APP_ENV.LLM_COMPACT_THRESHOLD
       ) {
-        const compacted = await client.responses.compact(
-          {
-            model: getConfiguredDeploymentName(model),
-            instructions,
-            input: [...state.inputItems, ...currentInput].map(
-              normalizeItemForRequest,
-            ),
-          },
-          { signal: options.signal },
+        const { compactable, preserved } = splitCompactableHistory(
+          state.inputItems,
         );
-        state.inputItems = [];
-        state.contextTokens = undefined;
-        currentInput = compacted.output as ResponseInputItem[];
-        currentResponseId = await saveFailedResponseInputCheckpoint(
-          currentInput,
-          currentResponseId,
-          state,
-          options,
-        );
-        currentInput = [];
+        if (
+          compactable.length > 0 &&
+          compactable.at(-1)?.type !== "compaction"
+        ) {
+          const compacted = await client.responses.compact(
+            {
+              model: getConfiguredDeploymentName(model),
+              instructions,
+              input: compactable.map(normalizeItemForRequest),
+            },
+            { signal: options.signal },
+          );
+          compactedThisStep = true;
+          state.inputItems = [
+            ...(compacted.output as ResponseInputItem[]),
+            ...preserved,
+          ];
+          state.contextTokens = undefined;
+        }
       }
       const response = await createLlmResponse(
         client,
