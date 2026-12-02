@@ -16,7 +16,9 @@ for (const [key, value] of Object.entries({
 }))
   Bun.env[key] = value;
 
-const { requestLlm, LlmRequestError } = await import("./llm.ts");
+const { requestLlm, LlmRequestError, getLlmErrorLabel } = await import(
+  "./llm.ts"
+);
 const { setLlmDeploymentName } = await import("./llm-deployments.ts");
 const { initDatabase } = await import("./database.ts");
 const {
@@ -1054,6 +1056,70 @@ test("a provider outage mid-stream is retried after 1, 5 and 10 seconds before f
       return true;
     });
     strictEqual(requests, 4);
+  } finally {
+    jest.useRealTimers();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a failed terminal response without an error retries and stays resumable if it persists", async () => {
+  setLlmDeploymentName("big", "stream-test");
+  const originalFetch = globalThis.fetch;
+  jest.useFakeTimers();
+  try {
+    for (const recover of [true, false]) {
+      const inputs: unknown[] = [];
+      globalThis.fetch = (async (_url, init) => {
+        inputs.push(JSON.parse(String(init?.body)).input);
+        if (recover && inputs.length === 2) {
+          return sse([
+            created,
+            {
+              type: "response.completed",
+              response: response("resp_recovered"),
+            },
+          ]);
+        }
+        return sse([
+          created,
+          {
+            type: "response.failed",
+            response: {
+              ...response(`resp_failed_${inputs.length}`, []),
+              status: "failed",
+              error: null,
+            },
+          },
+        ]);
+      }) as typeof fetch;
+
+      const pending = requestLlm("Work", [], undefined, {}, "Be brief.");
+      const checked = recover
+        ? pending.then((result) => strictEqual(result.response, "Hello!"))
+        : rejects(pending, (error) => {
+            ok(error instanceof LlmRequestError);
+            ok(error.lastResponseId?.startsWith("resp-local-"));
+            ok(error.details.includes("resp_failed_4"));
+            strictEqual(
+              getLlmErrorLabel(error),
+              "Model provider returned a failed response",
+            );
+            return true;
+          });
+      await settleMicrotasks();
+      strictEqual(inputs.length, 1);
+      const delays = recover ? [1000] : [1000, 5000, 10_000];
+      for (const [index, delayMs] of delays.entries()) {
+        jest.advanceTimersByTime(delayMs - 1);
+        await settleMicrotasks();
+        strictEqual(inputs.length, index + 1);
+        jest.advanceTimersByTime(1);
+        await settleMicrotasks();
+        strictEqual(inputs.length, index + 2);
+        deepStrictEqual(inputs.at(-1), inputs[0]);
+      }
+      await checked;
+    }
   } finally {
     jest.useRealTimers();
     globalThis.fetch = originalFetch;

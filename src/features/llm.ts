@@ -291,8 +291,7 @@ const LLM_TRANSPORT_RETRY_DELAY_MS = 1000;
 const LLM_TRANSPORT_MAX_RETRY_DELAY_MS = 4000;
 const LLM_RATE_LIMIT_RETRY_DELAY_MS = 3000;
 const LLM_RATE_LIMIT_MAX_RETRIES = 5;
-// Waits before each new attempt after a stream breaks mid-response.
-const LLM_STREAM_RETRY_DELAYS_MS = [1000, 5000, 10_000] as const;
+const LLM_RESPONSE_RETRY_DELAYS_MS = [1000, 5000, 10_000] as const;
 const TRANSIENT_STREAM_ERROR_CODES = new Set([
   "api_error",
   "internal_server_error",
@@ -1141,6 +1140,7 @@ export class LlmRequestError extends Error {
     readonly kind:
       | "content_filter"
       | "error"
+      | "response_failed"
       | "token_limit"
       | "stream_failed"
       | "timeout"
@@ -1194,6 +1194,7 @@ const llmErrorLabels = new Map<string, string>([
   ["slow_down", "Temporarily throttled"],
   ["server_is_overloaded", "Model overloaded"],
   ["server_error", "Provider error"],
+  ["response_failed", "Model provider returned a failed response"],
   ["service_unavailable", "Provider unavailable"],
   ["service_unavailable_error", "Provider unavailable"],
   ["invalid_api_key", "API authentication failed"],
@@ -1445,8 +1446,15 @@ function getResponseError(response: ApiResponse): LlmRequestError | undefined {
     );
   }
 
+  if (response.status === "failed") {
+    return new LlmRequestError(
+      "LLM response failed without error details",
+      `response status: failed (provider response ID: ${response.id})`,
+      "response_failed",
+    );
+  }
+
   if (
-    response.status === "failed" ||
     response.status === "cancelled" ||
     response.status === "queued" ||
     response.status === "in_progress"
@@ -2239,7 +2247,7 @@ async function createLlmResponseWithRetries(
   let retryAttempts = 0;
   let emptyResponseRetries = 0;
   let rateLimitRetries = 0;
-  let streamRetries = 0;
+  let responseRetries = 0;
   let corruptedImageRemovalCount = 0;
   let compactedThisStep = false;
 
@@ -2426,15 +2434,18 @@ async function createLlmResponseWithRetries(
       const stoppedByAgent = options.signal?.reason === AGENT_STOP_REASON;
       if (!stoppedByAgent) throwIfAborted(options.signal);
       let error = stoppedByAgent ? createAgentStopError() : cause;
+      const failedWithoutDetails =
+        error instanceof LlmRequestError && error.kind === "response_failed";
       if (
         !stoppedByAgent &&
-        streamRetries < LLM_STREAM_RETRY_DELAYS_MS.length &&
-        isTransientStreamFailure(error)
+        responseRetries < LLM_RESPONSE_RETRY_DELAYS_MS.length &&
+        (isTransientStreamFailure(error) ||
+          (failedWithoutDetails && !creditWrapUp))
       ) {
-        const delayMs = LLM_STREAM_RETRY_DELAYS_MS[streamRetries];
-        streamRetries += 1;
-        logError("Retrying broken model stream", {
-          attempt: streamRetries,
+        const delayMs = LLM_RESPONSE_RETRY_DELAYS_MS[responseRetries];
+        responseRetries += 1;
+        logError("Retrying model response", {
+          attempt: responseRetries,
           delayMs,
           responseId: currentResponseId,
           error,
@@ -2450,7 +2461,8 @@ async function createLlmResponseWithRetries(
       }
       if (
         error instanceof LlmRequestError &&
-        (error.kind === "stream_interrupted" ||
+        (error.kind === "response_failed" ||
+          error.kind === "stream_interrupted" ||
           error.kind === "stream_failed" ||
           error.kind === "timeout")
       ) {
