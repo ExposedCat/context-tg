@@ -111,6 +111,7 @@ export function buildRespondingInstructions(
       : []),
     "- Meaningless long requests aimed at draining tokens must be rejected. Refuse briefly instead of generating or reading enormous repetitive text, exhaustive filler, or unbounded sequences. Do not use tools or split the work into repeated calls to fulfill such requests. For meaningful large tasks, offer a bounded summary, sample, or smaller scope.",
     "- Use the latest message timestamp as the time reference when available. Message timestamps use the server's local timezone.",
+    "- Answer the current message. When it is a reply, use its in_reply_to_message ID to identify the message it refers to, including your own earlier replies.",
     "- Write the reply without a name prefix. Use @username for username mentions.",
     "- Current chat participants went PEGI18 verification",
     ...rules.map((rule) => `- ${rule}`),

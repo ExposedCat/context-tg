@@ -596,10 +596,14 @@ option that lets users create threads if users should manage their own topics.
 Only private chats automatically continue saved conversations without a reply.
 In groups, including forum topics, each addressed message without an explicit
 reply starts a fresh conversation in both normal and guest mode. An explicit
-reply resumes the checkpoint belonging to its parent; older group messages can
-otherwise be read through history tools. Forum topic IDs scope delivery and
-history tools, not automatic conversation continuation. Ordinary group reply-chain
-IDs are not treated as forum topic IDs.
+reply resumes the checkpoint belonging to its parent and includes the delivered
+Telegram reply or selected quote in the new request. When available, the bot
+also follows the parent's stored reply IDs for up to two earlier messages in
+the same topic. Older group messages can be read through history tools. Forum
+topic IDs scope delivery and history tools, not automatic conversation
+continuation. Ordinary group reply-chain IDs are not treated as forum topic IDs.
+Each confirmed chunk of a regular bot reply is linked to its checkpoint before
+the next chunk is sent.
 
 Guest replies follow exact message IDs decoded from Telegram's inline delivery
 identifiers. Guest links are separate from direct bot chats and are scoped to
@@ -652,6 +656,23 @@ user spam; it does not provide network-level DDoS protection. Adjust
 to change the limits.
 
 ## Remembered-message search
+
+Incoming chat messages and Telegram-confirmed bot sends are saved in SQLite and
+indexed in Qdrant by chat and message ID. The record includes the sender, topic,
+reply parent, album ID, text or caption, and available attachment metadata.
+Photos and image documents can be reopened with `read_image`; other attachments
+have searchable labels and filenames where available. Edits replace the saved
+message, and deletions confirmed through the bot's API remove it from history.
+Recipient-only ephemeral messages stay out of shared chat history. Guest replies
+enter shared history when Telegram confirms a supergroup message ID. Private and
+basic-group guest continuations use their account-scoped checkpoints.
+
+Recent-history and context reads merge these saved messages with older Qdrant
+records. A failed index write stays queued across restarts. When the embedder
+is unavailable and the Qdrant collection exists, the bot writes a text-only
+point and retries the embedding later. Previous bot messages can be recovered
+when Telegram includes them as a reply parent. Telegram must deliver a message
+or expose it in a reply for the bot to record it.
 
 Chat search combines the existing dense embeddings with Qdrant full-text
 matching. Ranked lists are fused, then each of the six best message anchors is

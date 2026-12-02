@@ -190,6 +190,7 @@ async function sendPeriodicTroll(
     return;
   const topicScope = getMessageTopicScope(message, message.reply_to_message);
   const messages = await readLastMessages(TROLLING_CONTEXT_MESSAGE_COUNT, {
+    database: ctx.database,
     chatId,
     messageId: message.message_id,
     threadId: topicScope,

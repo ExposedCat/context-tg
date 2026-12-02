@@ -1,5 +1,5 @@
 import { createDebug } from "@grammyjs/debug";
-import { Composer } from "grammy";
+import { Composer, type Transformer } from "grammy";
 import OpenAI from "openai";
 import type { Context } from "../bot.ts";
 import { delay, throwIfAborted } from "../utils/async.ts";
@@ -9,11 +9,62 @@ import { APP_ENV } from "./env.ts";
 import { formatImageMarkdown, saveImageFileId } from "./images.ts";
 import { fetchLlmProvider, withLlmFallback } from "./llm-provider.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
+import {
+  getDueMessageIndexes,
+  getPendingMessageIndex,
+  saveMessageForIndexing,
+  setMessageIndexRetry,
+} from "./message-journal.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
+import {
+  getLargestPhoto,
+  getMessageImageAttachments,
+  getRichMessageText,
+  isRecord,
+  type PhotoSize,
+  type TelegramDocument,
+  type TelegramRichMessage,
+} from "./telegram-message-content.ts";
 
-type RememberedMessage = {
+const ATTACHMENT_KEYS = [
+  "animation",
+  "audio",
+  "document",
+  "live_photo",
+  "paid_media",
+  "photo",
+  "sticker",
+  "story",
+  "video",
+  "video_note",
+  "voice",
+] as const;
+const OTHER_CONTENT_KEYS = [
+  "checklist",
+  "contact",
+  "dice",
+  "game",
+  "location",
+  "poll",
+  "venue",
+  "forum_topic_created",
+  "forum_topic_edited",
+  "forum_topic_closed",
+  "forum_topic_reopened",
+] as const;
+
+type RememberedMessage = Partial<
+  Record<(typeof ATTACHMENT_KEYS | typeof OTHER_CONTENT_KEYS)[number], unknown>
+> & {
   message_id: number;
-  chat?: { type: string };
+  chat?: ForwardChat & { type: string };
+  from?: Sender;
+  sender_chat?: ForwardChat;
+  author_signature?: string;
+  edit_date?: number;
+  ephemeral_message_id?: number;
+  receiver_user?: unknown;
+  business_connection_id?: string;
   message_thread_id?: number;
   media_group_id?: string;
   is_topic_message?: boolean;
@@ -26,22 +77,15 @@ type RememberedMessage = {
   date: number;
   text?: string;
   caption?: string;
+  rich_message?: TelegramRichMessage;
   entities?: MessageEntity[];
   caption_entities?: MessageEntity[];
-  photo?: Array<{
-    file_id: string;
-    width: number;
-    height: number;
-  }>;
-  document?: {
-    file_id: string;
-    file_name?: string;
-    mime_type?: string;
-  };
+  photo?: PhotoSize[];
+  document?: TelegramDocument;
   sticker?: {
     emoji?: string;
   };
-  via_bot?: unknown;
+  via_bot?: Sender;
   forward_origin?: ForwardOrigin;
   forward_from?: Sender;
   forward_sender_name?: string;
@@ -54,6 +98,7 @@ type Sender = {
   first_name: string;
   last_name?: string;
   username?: string;
+  is_bot?: boolean;
 };
 
 type ForwardChat = {
@@ -100,6 +145,15 @@ export type MessageMetadata = {
   media_group_id?: string;
   thread_id?: number;
   reply_to_message_id?: number;
+  media?: RememberedMedia[];
+};
+
+type RememberedMedia = {
+  type: string;
+  file_id?: string;
+  name?: string;
+  mime_type?: string;
+  duration?: number;
 };
 
 export type MessageSearchMatch = "semantic" | "lexical" | "phrase";
@@ -168,6 +222,9 @@ const logError = createDebug("app:messages:error");
 
 const DEFAULT_SEARCH_LIMIT = 20;
 const RRF_RANK_CONSTANT = 60;
+const MESSAGE_INDEX_TIMEOUT_MS = 10_000;
+const MESSAGE_INDEX_RETRY_MS = 30_000;
+const MESSAGE_INDEX_RETRY_BATCH_SIZE = 16;
 const QDRANT_READ_RETRY_DELAYS_MS = [100, 200, 400] as const;
 const QDRANT_TRANSIENT_ERROR_CODES = new Set([
   "ECONNRESET",
@@ -198,6 +255,11 @@ const MESSAGE_PAYLOAD_INDEXES = [
 let setupPromise: Promise<void> | undefined;
 let setupVectorSize: number | undefined;
 let payloadIndexesPromise: Promise<boolean> | undefined;
+let lastObservation = 0;
+const activeMessageIndexes = new WeakMap<
+  Database,
+  Map<string, Promise<boolean>>
+>();
 
 export const messagesComposer = new Composer<Context>();
 
@@ -297,8 +359,8 @@ export async function qdrantRequest<T>(
   });
 }
 
-async function collectionExists(): Promise<boolean> {
-  return requestQdrant(getCollectionPath(), {}, async (response) => {
+async function collectionExists(signal?: AbortSignal): Promise<boolean> {
+  return requestQdrant(getCollectionPath(), { signal }, async (response) => {
     if (response.status === 404) {
       return false;
     }
@@ -314,8 +376,10 @@ async function collectionExists(): Promise<boolean> {
   });
 }
 
-async function getCollectionInfo(): Promise<QdrantCollectionInfo | undefined> {
-  return requestQdrant(getCollectionPath(), {}, async (response) => {
+async function getCollectionInfo(
+  signal?: AbortSignal,
+): Promise<QdrantCollectionInfo | undefined> {
+  return requestQdrant(getCollectionPath(), { signal }, async (response) => {
     if (response.status === 404) {
       return undefined;
     }
@@ -352,13 +416,15 @@ function getPayloadIndexType(
   return typeof fieldSchema === "string" ? fieldSchema : fieldSchema.type;
 }
 
-export async function ensureMessagePayloadIndexes(): Promise<boolean> {
+export async function ensureMessagePayloadIndexes(
+  signal = AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS),
+): Promise<boolean> {
   if (payloadIndexesPromise) {
     return payloadIndexesPromise;
   }
 
   payloadIndexesPromise = (async () => {
-    const collectionInfo = await getCollectionInfo();
+    const collectionInfo = await getCollectionInfo(signal);
 
     if (!collectionInfo) {
       payloadIndexesPromise = undefined;
@@ -375,6 +441,7 @@ export async function ensureMessagePayloadIndexes(): Promise<boolean> {
 
       await qdrantRequest(getCollectionPath("/index?wait=true"), {
         method: "PUT",
+        signal,
         body: JSON.stringify({
           field_name: fieldName,
           field_schema: fieldSchema,
@@ -399,13 +466,15 @@ async function setupQdrant(vectorSize: number): Promise<void> {
 
   setupVectorSize = vectorSize;
   setupPromise = (async () => {
-    if (await collectionExists()) {
+    const signal = AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS);
+    if (await collectionExists(signal)) {
       await ensureMessagePayloadIndexes();
       return;
     }
 
     await qdrantRequest(getCollectionPath(), {
       method: "PUT",
+      signal,
       body: JSON.stringify({
         vectors: {
           size: vectorSize,
@@ -425,7 +494,10 @@ async function setupQdrant(vectorSize: number): Promise<void> {
   return setupPromise;
 }
 
-async function embed(texts: string[]): Promise<number[][]> {
+async function embed(
+  texts: string[],
+  signal?: AbortSignal,
+): Promise<number[][]> {
   const input = texts.map((text) => text.trim()).filter(Boolean);
 
   if (input.length === 0) {
@@ -443,11 +515,13 @@ async function embed(texts: string[]): Promise<number[][]> {
     (fallback) =>
       (fallback ? client.withOptions(fallback) : client).embeddings.create(
         request,
+        { signal },
       ),
     {
       service: "embedder",
       operation: "embedding",
       model: request.model,
+      signal,
       getResultTelemetry: (response) =>
         response.usage && { input_tokens: response.usage.prompt_tokens },
     },
@@ -455,13 +529,27 @@ async function embed(texts: string[]): Promise<number[][]> {
   const vectors = response.data.map((item) => item.embedding);
   const firstVector = vectors[0];
 
-  if (!firstVector) {
+  if (!firstVector?.length) {
     return [];
   }
 
   await setupQdrant(firstVector.length);
 
   return vectors;
+}
+
+async function embedForHistory(texts: string[]): Promise<number[][]> {
+  try {
+    return await embed(texts, AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS));
+  } catch (error) {
+    logError(
+      "Message embeddings unavailable; using text-only indexing or search",
+      {
+        error,
+      },
+    );
+    return [];
+  }
 }
 
 function getMessageThreadId(message: RememberedMessage): number | undefined {
@@ -560,109 +648,123 @@ function getForwardedFromName(message: RememberedMessage): string | undefined {
 }
 
 function getMessageText(message: RememberedMessage): string | undefined {
-  const text = message.text ?? message.caption;
-  return text === undefined ? undefined : parseDanbooruOptions(text).text;
+  const text =
+    message.text ?? message.caption ?? getRichMessageText(message.rich_message);
+  return text === undefined || message.from?.is_bot
+    ? text
+    : parseDanbooruOptions(text).text;
 }
 
-function isImageDocument(
-  document: RememberedMessage["document"],
-): document is NonNullable<RememberedMessage["document"]> {
-  if (!document) {
-    return false;
-  }
-
-  const extension = document.file_name?.split(".").at(-1)?.toLocaleLowerCase();
-  return (
-    document.mime_type?.startsWith("image/") === true ||
-    ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif"].includes(
-      extension ?? "",
-    )
-  );
+function getAttachment(
+  type: string,
+  value: unknown,
+): RememberedMedia | undefined {
+  if (value === undefined) return undefined;
+  const file = Array.isArray(value) ? getLargestPhoto(value) : value;
+  const details = isRecord(file) ? file : {};
+  const name = details.file_name ?? details.title ?? details.emoji;
+  return {
+    type,
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof details.file_id === "string"
+      ? { file_id: details.file_id }
+      : {}),
+    ...(typeof details.mime_type === "string"
+      ? { mime_type: details.mime_type }
+      : {}),
+    ...(typeof details.duration === "number"
+      ? { duration: details.duration }
+      : {}),
+  };
 }
 
-function hasImageAttachment(message: RememberedMessage): boolean {
-  return (
-    (message.photo !== undefined && message.photo.length > 0) ||
-    isImageDocument(message.document)
-  );
-}
-
-function getLargestPhoto(message: RememberedMessage) {
-  return message.photo?.toSorted(
-    (left, right) => right.width * right.height - left.width * left.height,
-  )[0];
-}
-
-async function getImageMarkdown(
-  database: Database,
-  message: RememberedMessage,
-): Promise<string | undefined> {
-  const photo = getLargestPhoto(message);
-
-  if (photo) {
-    const image = await saveImageFileId(database, photo.file_id, "photo");
-    return formatImageMarkdown(image.id, image.media_type);
-  }
-
-  if (isImageDocument(message.document)) {
-    const image = await saveImageFileId(
-      database,
-      message.document.file_id,
-      "document",
+function getRichMedia(blocks: unknown[]): RememberedMedia[] {
+  return blocks.flatMap((block) => {
+    if (!isRecord(block)) return [];
+    const type = typeof block.type === "string" ? block.type : "";
+    const attachment = getAttachment(
+      type === "voice_note" ? "voice" : type,
+      block[type],
     );
-    return formatImageMarkdown(image.id, image.media_type);
-  }
+    return [
+      ...(attachment && (attachment.file_id || type === "map")
+        ? [attachment]
+        : []),
+      ...getRichMedia(Array.isArray(block.blocks) ? block.blocks : []),
+      ...getRichMedia(Array.isArray(block.items) ? block.items : []),
+    ];
+  });
+}
 
-  return undefined;
+function getMessageMedia(message: RememberedMessage): RememberedMedia[] {
+  return [
+    ...ATTACHMENT_KEYS.flatMap((type) => {
+      // Telegram also populates document for an animation for compatibility.
+      if (type === "document" && message.animation) return [];
+      const attachment = getAttachment(type, message[type]);
+      return attachment ? [attachment] : [];
+    }),
+    ...getRichMedia(message.rich_message?.blocks ?? []),
+  ];
+}
+
+function formatMediaMarker({ type, name }: RememberedMedia): string {
+  return `[${type.replaceAll("_", " ")}${name?.trim() ? ` ${name.trim()}` : ""}]`;
+}
+
+function getOtherContent(message: RememberedMessage): string | undefined {
+  const type = OTHER_CONTENT_KEYS.find((key) => message[key] !== undefined);
+  if (!type) return undefined;
+  const value = message[type];
+  const details = isRecord(value) ? value : {};
+  const title =
+    details.question ??
+    details.title ??
+    details.name ??
+    details.first_name ??
+    details.emoji;
+  return formatMediaMarker({
+    type,
+    ...(typeof title === "string" ? { name: title } : {}),
+  });
 }
 
 export async function formatRememberedMessageContent(
   database: Database,
   message: RememberedMessage,
-): Promise<string | undefined> {
-  return getMessageContent(message, await getImageMarkdown(database, message));
-}
-
-function formatStickerMarker(emoji: string | undefined): string {
-  const trimmedEmoji = emoji?.trim();
-  return trimmedEmoji ? `[sticker ${trimmedEmoji}]` : "[sticker]";
-}
-
-function getStickerMarker(message: RememberedMessage): string | undefined {
-  return message.sticker
-    ? formatStickerMarker(message.sticker.emoji)
-    : undefined;
-}
-
-function getMessageContent(
-  message: RememberedMessage,
-  photoMarkdown?: string,
-): string | undefined {
-  const text = getMessageText(message);
-  const parts = [photoMarkdown, getStickerMarker(message), text].filter(
-    (part): part is string => part !== undefined && part.trim() !== "",
+  media = getMessageMedia(message),
+): Promise<string> {
+  const imageReferences = await Promise.all(
+    getMessageImageAttachments(message).map(async ({ fileId, mediaType }) => {
+      const image = await saveImageFileId(database, fileId, mediaType);
+      return [fileId, formatImageMarkdown(image.id, image.media_type)] as const;
+    }),
   );
-
-  return parts.length > 0 ? parts.join("\n") : undefined;
+  const imageMarkdown = new Map(imageReferences);
+  const parts = [
+    ...media.map(
+      (attachment) =>
+        (attachment.file_id && imageMarkdown.get(attachment.file_id)) ||
+        formatMediaMarker(attachment),
+    ),
+    getOtherContent(message),
+    getMessageText(message),
+  ].filter((part): part is string => part !== undefined && part.trim() !== "");
+  return parts.join("\n") || "[Telegram message]";
 }
 
-function getIndexableText(
-  message: RememberedMessage,
-  photoMarkdown?: string,
-): string | undefined {
-  const content = getMessageContent(message, photoMarkdown);
-
-  if (!content) {
-    return undefined;
-  }
-
-  const forwardedFromName = getForwardedFromName(message);
-
-  if (!forwardedFromName) {
-    return content;
-  }
-
-  return `Forwarded from ${JSON.stringify(forwardedFromName)}\n${content}`;
+function getMessageSender(message: RememberedMessage): Sender | undefined {
+  const author = message.sender_chat ?? message.from ?? message.chat;
+  if (author?.id === undefined) return undefined;
+  return {
+    ...author,
+    id: author.id,
+    first_name:
+      message.author_signature ??
+      ("title" in author ? author.title : undefined) ??
+      author.first_name ??
+      "",
+  };
 }
 
 function hasCommandEntity(message: RememberedMessage): boolean {
@@ -672,47 +774,29 @@ function hasCommandEntity(message: RememberedMessage): boolean {
   ].some((entity) => entity.type === "bot_command" && entity.offset === 0);
 }
 
-function shouldSkipIndexing(message: RememberedMessage): boolean {
-  if (message.via_bot) {
-    return true;
-  }
-
-  return (
-    !hasImageAttachment(message) && getIndexableText(message) === undefined
-  );
-}
-
-async function indexMessage(
+async function buildMessageMetadata(
   database: Database,
   message: RememberedMessage,
-  sender: Sender,
   chatId: number,
-): Promise<void> {
-  const senderName = getSenderName(sender);
-  const text = getIndexableText(
+): Promise<MessageMetadata> {
+  const sender = getMessageSender(message);
+  const media = getMessageMedia(message);
+  const content = await formatRememberedMessageContent(
+    database,
     message,
-    await getImageMarkdown(database, message),
+    media,
   );
-  if (!text) {
-    return;
-  }
-
-  const vectors = await embed([`${senderName}: ${text}`]);
-  const vector = vectors[0];
-
-  if (!vector) {
-    return;
-  }
-
-  const date = new Date(message.date * 1000);
+  const forwardedFromName = getForwardedFromName(message);
   const threadId = getMessageThreadId(message);
   const replyToMessageId = getReplyToMessageId(message);
-  const payload: MessageMetadata = {
-    text,
-    date: date.toISOString(),
+  return {
+    text: forwardedFromName
+      ? `Forwarded from ${JSON.stringify(forwardedFromName)}\n${content}`
+      : content,
+    date: new Date(message.date * 1000).toISOString(),
     date_timestamp: message.date,
-    sender_name: senderName,
-    sender_id: sender.id,
+    sender_name: sender ? getSenderName(sender) : String(chatId),
+    sender_id: sender?.id ?? chatId,
     chat_id: chatId,
     message_id: message.message_id,
     ...(message.media_group_id !== undefined
@@ -722,32 +806,40 @@ async function indexMessage(
     ...(replyToMessageId !== undefined
       ? { reply_to_message_id: replyToMessageId }
       : {}),
+    ...(media.length > 0 ? { media } : {}),
   };
-
-  await qdrantRequest(getCollectionPath("/points"), {
-    method: "PUT",
-    body: JSON.stringify({
-      points: [
-        {
-          id: await getPointId(chatId, message.message_id),
-          vector,
-          payload,
-        },
-      ],
-    }),
-  });
 }
 
-async function deleteIndexedMessage(
+async function indexMessage(
   chatId: number,
   messageId: number,
-): Promise<void> {
-  await qdrantRequest(getCollectionPath("/points/delete"), {
-    method: "POST",
-    body: JSON.stringify({
-      points: [await getPointId(chatId, messageId)],
-    }),
+  payload: MessageMetadata | null,
+): Promise<boolean> {
+  const id = await getPointId(chatId, messageId);
+  if (!payload) {
+    const signal = AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS);
+    if (await collectionExists(signal)) {
+      await qdrantRequest(getCollectionPath("/points/delete?wait=true"), {
+        method: "POST",
+        body: JSON.stringify({ points: [id] }),
+        signal,
+      });
+    }
+    return true;
+  }
+
+  const vectors = await embedForHistory([
+    `${payload.sender_name}: ${payload.text}`,
+  ]);
+  const vector = vectors[0];
+  if (!vector && !(await ensureMessagePayloadIndexes())) return false;
+
+  await qdrantRequest(getCollectionPath("/points?wait=true"), {
+    method: "PUT",
+    body: JSON.stringify({ points: [{ id, vector: vector ?? {}, payload }] }),
+    signal: AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS),
   });
+  return vector !== undefined;
 }
 
 function getSearchFilter(
@@ -944,7 +1036,7 @@ export async function search(
       (options.exactPhrases ?? []).map((query) => query.trim()).filter(Boolean),
     ),
   ];
-  const vectors = await embed(queries);
+  const vectors = await embedForHistory(queries);
   if (
     vectors.length === 0 &&
     (queries.length > 0 || exactPhrases.length > 0) &&
@@ -982,40 +1074,262 @@ export async function search(
   return fuseRankedMessageLists(lists, limit);
 }
 
-async function handleIndexMessage(
+function getActiveMessageIndexes(database: Database) {
+  let indexes = activeMessageIndexes.get(database);
+  if (!indexes) {
+    indexes = new Map();
+    activeMessageIndexes.set(database, indexes);
+  }
+  return indexes;
+}
+
+function queueMessageIndex(
+  database: Database,
+  chatId: number,
+  messageId: number,
+): Promise<boolean> {
+  const indexes = getActiveMessageIndexes(database);
+  const key = `${chatId}:${messageId}`;
+  // Edits and deletions must never overtake a write for the same Telegram ID.
+  const previous = indexes.get(key) ?? Promise.resolve(false);
+  const active = previous
+    .then(async () => {
+      const row = await getPendingMessageIndex(database, chatId, messageId);
+      if (!row || (row.next_attempt_at ?? 0) > Date.now()) return false;
+      let indexed = false;
+      try {
+        const payload = row.payload
+          ? (JSON.parse(row.payload) as MessageMetadata)
+          : null;
+        indexed = await indexMessage(chatId, messageId, payload);
+      } catch (error) {
+        logError("Failed to index Telegram message; will retry", {
+          chatId,
+          messageId,
+          error,
+        });
+      }
+      await setMessageIndexRetry(
+        database,
+        row,
+        indexed ? null : Date.now() + MESSAGE_INDEX_RETRY_MS,
+      );
+      return indexed;
+    })
+    .catch((error) => {
+      logError("Failed to process pending Telegram message", {
+        chatId,
+        messageId,
+        error,
+      });
+      return false;
+    });
+  indexes.set(key, active);
+  void active.then(() => {
+    if (indexes.get(key) === active) indexes.delete(key);
+  });
+  return active;
+}
+
+export async function waitForMessageIndexes(
+  database: Database | undefined,
+  chatId: number,
+): Promise<void> {
+  if (!database) return;
+  const indexes = activeMessageIndexes.get(database);
+  if (!indexes) return;
+  const prefix = `${chatId}:`;
+  await Promise.all(
+    [...indexes].flatMap(([key, promise]) =>
+      key.startsWith(prefix) ? [promise] : [],
+    ),
+  );
+}
+
+export function startMessageIndexDispatcher(database: Database): void {
+  let running = false;
+  const retryPending = async () => {
+    if (running) return;
+    running = true;
+    try {
+      const indexes = getActiveMessageIndexes(database);
+      const due = await getDueMessageIndexes(
+        database,
+        MESSAGE_INDEX_RETRY_BATCH_SIZE,
+      );
+      await Promise.all(
+        due.flatMap(({ chat_id, message_id }) =>
+          indexes.has(`${chat_id}:${message_id}`)
+            ? []
+            : [queueMessageIndex(database, chat_id, message_id)],
+        ),
+      );
+    } catch (error) {
+      logError("Failed to retry pending Telegram messages", { error });
+    } finally {
+      running = false;
+    }
+  };
+  void retryPending();
+  setInterval(() => void retryPending(), MESSAGE_INDEX_RETRY_MS).unref();
+}
+
+function isChatMessage(
+  message: RememberedMessage,
+): message is RememberedMessage & {
+  chat: ForwardChat & { id: number; type: string };
+} {
+  return (
+    Number.isSafeInteger(message.chat?.id) &&
+    Number.isSafeInteger(message.message_id) &&
+    message.message_id > 0 &&
+    Number.isFinite(message.date) &&
+    message.date > 0 &&
+    message.ephemeral_message_id === undefined &&
+    message.receiver_user === undefined &&
+    message.business_connection_id === undefined
+  );
+}
+
+type RecordedMessage = { indexed: Promise<boolean> };
+
+export async function rememberTelegramMessage(
   database: Database,
   message: RememberedMessage,
-  sender: Sender,
-  chatId: number,
-  action: "indexed" | "reindexed",
-): Promise<boolean> {
-  if (shouldSkipIndexing(message)) {
-    if (action === "reindexed") {
-      try {
-        await deleteIndexedMessage(chatId, message.message_id);
-        logDebug("Message removed from index", {
-          chatId,
-          messageId: message.message_id,
-        });
-      } catch (error) {
-        logError("Failed to remove skipped message from index", { error });
-      }
-    }
-
-    return false;
-  }
-
+  fromReply = false,
+): Promise<RecordedMessage | undefined> {
+  if (!isChatMessage(message)) return undefined;
+  // Capture receipt order before resolving attachments, which can finish out
+  // of order for two edits Telegram timestamps in the same second.
+  const observedAt = Math.max(lastObservation + 1, Date.now() * 1_000);
+  lastObservation = observedAt;
+  const chatId = message.chat.id;
   try {
-    await indexMessage(database, message, sender, chatId);
-    logDebug(`Message ${action}`, {
+    const payload = await buildMessageMetadata(database, message, chatId);
+    const saved = await saveMessageForIndexing(
+      database,
+      chatId,
+      message.message_id,
+      payload,
+      message.edit_date ?? 0,
+      fromReply,
+      observedAt,
+    );
+    if (!saved) return undefined;
+    return { indexed: queueMessageIndex(database, chatId, message.message_id) };
+  } catch (error) {
+    logError("Failed to persist Telegram message", {
       chatId,
       messageId: message.message_id,
+      error,
     });
-    return true;
-  } catch (error) {
-    logError(`Failed to ${action} message`, { error });
-    return false;
+    return undefined;
   }
+}
+
+async function forgetTelegramMessage(
+  database: Database,
+  chatId: number,
+  messageId: number,
+): Promise<void> {
+  try {
+    if (
+      await saveMessageForIndexing(database, chatId, messageId, null, 0, false)
+    )
+      void queueMessageIndex(database, chatId, messageId);
+  } catch (error) {
+    logError("Failed to record Telegram message deletion", {
+      chatId,
+      messageId,
+      error,
+    });
+  }
+}
+
+export function createMessageIndexTransformer(database: Database): Transformer {
+  return async (prev, method, payload, signal) => {
+    const response = await prev(method, payload, signal);
+    const args: unknown = payload;
+    if (!response.ok || !isRecord(args)) return response;
+
+    if (method === "deleteMessage" || method === "deleteMessages") {
+      const chatId =
+        typeof args.chat_id === "number" || typeof args.chat_id === "string"
+          ? Number(args.chat_id)
+          : NaN;
+      const ids =
+        method === "deleteMessage" ? [args.message_id] : args.message_ids;
+      if (Number.isSafeInteger(chatId) && Array.isArray(ids)) {
+        await Promise.all(
+          ids.flatMap((id) =>
+            typeof id === "number" && id > 0
+              ? [forgetTelegramMessage(database, chatId, id)]
+              : [],
+          ),
+        );
+      }
+      return response;
+    }
+
+    if (
+      !/^(?:send|editMessage|forwardMessage|stopPoll)/.test(method) ||
+      args.ephemeral_message_parameters !== undefined ||
+      args.business_connection_id !== undefined
+    )
+      return response;
+
+    const result: unknown = response.result;
+    const messages: unknown[] = Array.isArray(result) ? result : [result];
+    await Promise.all(
+      messages.flatMap((sent) => {
+        if (!isRecord(sent) || !isRecord(sent.chat)) return [];
+        const message = sent as unknown as RememberedMessage;
+        const requestedTopic = args.message_thread_id;
+        const hasReturnedContent =
+          message.text !== undefined ||
+          message.caption !== undefined ||
+          message.rich_message !== undefined;
+        return [
+          rememberTelegramMessage(database, {
+            ...message,
+            ...(typeof requestedTopic === "number" && {
+              message_thread_id: message.message_thread_id ?? requestedTopic,
+              is_topic_message: true,
+            }),
+            ...(!hasReturnedContent &&
+              isRecord(args.rich_message) && {
+                rich_message: args.rich_message,
+              }),
+          }),
+        ];
+      }),
+    );
+    return response;
+  };
+}
+
+export async function rememberIncomingMessages(
+  ctx: Context,
+): Promise<RecordedMessage | undefined> {
+  const { update } = ctx;
+  const message =
+    update.message ??
+    update.edited_message ??
+    update.channel_post ??
+    update.edited_channel_post ??
+    (update.guest_message?.chat.type === "supergroup"
+      ? update.guest_message
+      : undefined);
+  if (!message) return undefined;
+
+  const recorded = rememberTelegramMessage(ctx.database, message);
+  const reply = message.reply_to_message;
+  // Recover older messages as Telegram exposes them. The reply snapshot can
+  // omit information such as its own parent, so keep any existing record.
+  if (reply?.chat?.id === message.chat.id) {
+    await rememberTelegramMessage(ctx.database, reply, true);
+  }
+  return recorded;
 }
 
 export function setIndexedTextMessageHandler(
@@ -1024,45 +1338,33 @@ export function setIndexedTextMessageHandler(
   indexedTextMessageHandler = handler;
 }
 
-messagesComposer.on("message", async (ctx, next) => {
+messagesComposer.use(async (ctx, next) => {
+  const recorded = await rememberIncomingMessages(ctx);
   await next();
 
-  void (async () => {
-    if (!ctx.from || !ctx.chat) {
-      return;
-    }
-
-    const message = ctx.message as RememberedMessage;
-    const indexed = await handleIndexMessage(
-      ctx.database,
-      message,
-      ctx.from,
-      ctx.chat.id,
-      "indexed",
-    );
-
-    if (
-      indexed &&
-      !hasCommandEntity(message) &&
-      !startsWithCommandPrefix(getMessageText(message))
-    ) {
-      await indexedTextMessageHandler?.(ctx, message, ctx.from, ctx.chat.id);
-    }
-  })();
-});
-
-messagesComposer.on("edited_message", async (ctx, next) => {
-  await next();
-
-  if (!ctx.from || !ctx.chat) {
+  const message: RememberedMessage | undefined = ctx.message;
+  const sender = ctx.from;
+  if (
+    !message ||
+    !sender ||
+    sender.is_bot ||
+    message.via_bot ||
+    !ctx.chat ||
+    hasCommandEntity(message) ||
+    startsWithCommandPrefix(getMessageText(message)) ||
+    (!getMessageText(message)?.trim() &&
+      !message.sticker &&
+      getMessageImageAttachments(message).length === 0)
+  )
     return;
-  }
 
-  void handleIndexMessage(
-    ctx.database,
-    ctx.editedMessage as RememberedMessage,
-    ctx.from,
-    ctx.chat.id,
-    "reindexed",
-  );
+  const chatId = ctx.chat.id;
+  void recorded?.indexed
+    .then(async (indexed) => {
+      if (indexed)
+        await indexedTextMessageHandler?.(ctx, message, sender, chatId);
+    })
+    .catch((error) =>
+      logError("Failed to handle indexed Telegram message", { error }),
+    );
 });

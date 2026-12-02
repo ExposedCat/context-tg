@@ -47,7 +47,6 @@ import {
   getRichMessageImageIds,
   RICH_MESSAGE_IMAGE_MARKDOWN_PATTERN,
   resolveRichMessageImageMedia,
-  type SavedImageMediaType,
   saveImage,
   saveImageFileId,
   stripRichMessageImages,
@@ -94,7 +93,8 @@ import { LlmSteering } from "./llm-steering.ts";
 import { MediaGroupCollector } from "./media-group-collector.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import { advanceMessageInterval } from "./message-intervals.ts";
-import type { MessageMetadata } from "./messages.ts";
+import { getRememberedMessage } from "./message-journal.ts";
+import { type MessageMetadata, rememberTelegramMessage } from "./messages.ts";
 import { PROACTIVE_TRIGGER_CHANCE } from "./proactive.ts";
 import {
   AGENT_STOP_REASON,
@@ -115,10 +115,20 @@ import {
   isImplicitTopicReply,
   disabledLinkPreviewOptions as linkPreviewOptions,
 } from "./telegram.ts";
+import {
+  getMessageImageAttachments,
+  getRichMessageText,
+  isRecord,
+  joinTextParts,
+  type PhotoSize,
+  type TelegramDocument,
+  type TelegramImageAttachment,
+  type TelegramRichMessage,
+} from "./telegram-message-content.ts";
 import { createLlmCallTelemetry } from "./telemetry.ts";
 import { countTextTokens } from "./text-tokens.ts";
 import {
-  createThread,
+  type CreateThread,
   getGuestThreadLink,
   getLatestTopicThread,
   getThread,
@@ -230,33 +240,8 @@ type MessageOrigin = { date?: number } & (
   | { type: "channel"; chat: TelegramChat; author_signature?: string }
 );
 
-type PhotoSize = {
-  file_id: string;
-  width: number;
-  height: number;
-  file_size?: number;
-};
-
-type TelegramDocument = {
-  file_id: string;
-  file_name?: string;
-  mime_type?: string;
-};
-
 type TelegramSticker = {
   emoji?: string;
-};
-
-type TelegramRichMessage = {
-  blocks?: unknown[];
-  markdown?: string;
-  html?: string;
-};
-
-type TelegramImageAttachment = {
-  fileId: string;
-  mimeType?: string;
-  mediaType: SavedImageMediaType;
 };
 
 type LlmRequestSourceMessage = {
@@ -325,10 +310,6 @@ const UNSUPPORTED_CAPTIONED_MEDIA_TYPES = [
   label: string;
 }>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function getMessageText(message: LlmContextMessage): string | undefined {
   const text =
     message.text ?? message.caption ?? getRichMessageText(message.rich_message);
@@ -349,119 +330,6 @@ export function getUserInputLimitError(
   return tokens > APP_ENV.LLM_MAX_USER_INPUT_TOKENS
     ? `Your message and the message you replied to exceed the ${APP_ENV.LLM_MAX_USER_INPUT_TOKENS.toLocaleString("en-US")}-token input limit. Please shorten the message or quoted text.`
     : undefined;
-}
-
-function joinTextParts(parts: Array<string | undefined>, separator: string) {
-  const text = parts
-    .filter((part): part is string => part !== undefined && part.trim() !== "")
-    .join(separator)
-    .trim();
-
-  return text || undefined;
-}
-
-function getRichTextText(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    return value;
-  }
-
-  if (Array.isArray(value)) {
-    return joinTextParts(value.map(getRichTextText), "");
-  }
-
-  if (!isRecord(value)) {
-    return undefined;
-  }
-
-  if (typeof value.alternative_text === "string") {
-    return value.alternative_text;
-  }
-
-  return (
-    getRichTextText(value.text) ??
-    (typeof value.expression === "string" ? value.expression : undefined)
-  );
-}
-
-function getRichCaptionText(value: unknown): string | undefined {
-  if (!isRecord(value)) {
-    return getRichTextText(value);
-  }
-
-  return joinTextParts(
-    [getRichTextText(value.text), getRichTextText(value.credit)],
-    "\n",
-  );
-}
-
-function getRichListItemText(value: unknown): string | undefined {
-  if (!isRecord(value) || !Array.isArray(value.blocks)) {
-    return undefined;
-  }
-
-  return getRichBlocksText(value.blocks);
-}
-
-function getRichTableCellsText(value: unknown): string | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-
-  return joinTextParts(
-    value.map((row) => {
-      if (!Array.isArray(row)) {
-        return undefined;
-      }
-
-      return joinTextParts(
-        row.map((cell) =>
-          isRecord(cell) ? getRichTextText(cell.text) : undefined,
-        ),
-        " | ",
-      );
-    }),
-    "\n",
-  );
-}
-
-function getRichBlockText(block: unknown): string | undefined {
-  if (!isRecord(block)) {
-    return undefined;
-  }
-
-  return joinTextParts(
-    [
-      getRichTextText(block.text),
-      typeof block.expression === "string" ? block.expression : undefined,
-      getRichTextText(block.summary),
-      Array.isArray(block.blocks) ? getRichBlocksText(block.blocks) : undefined,
-      Array.isArray(block.items)
-        ? joinTextParts(block.items.map(getRichListItemText), "\n")
-        : undefined,
-      getRichTableCellsText(block.cells),
-      getRichCaptionText(block.caption),
-      getRichTextText(block.credit),
-    ],
-    "\n",
-  );
-}
-
-function getRichBlocksText(blocks: unknown[]): string | undefined {
-  return joinTextParts(blocks.map(getRichBlockText), "\n");
-}
-
-function getRichMessageText(
-  richMessage: TelegramRichMessage | undefined,
-): string | undefined {
-  if (!richMessage) {
-    return undefined;
-  }
-
-  if (Array.isArray(richMessage.blocks)) {
-    return getRichBlocksText(richMessage.blocks);
-  }
-
-  return richMessage.markdown ?? richMessage.html;
 }
 
 function collectRichMessageXLinks(value: unknown, links: Set<string>): void {
@@ -610,17 +478,6 @@ function getLlmMessageContent(
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
-function getLargestPhoto(
-  photos: PhotoSize[] | undefined,
-): PhotoSize | undefined {
-  return photos?.toSorted((left, right) => {
-    const leftPixels = left.width * left.height;
-    const rightPixels = right.width * right.height;
-
-    return rightPixels - leftPixels;
-  })[0];
-}
-
 async function getMessageImageMarkdown(
   database: Database,
   message: LlmContextMessage | undefined,
@@ -643,122 +500,6 @@ async function getMessagesImageMarkdown(
   );
 
   return joinTextParts(markdown, "\n");
-}
-
-function getImageMimeTypeFromFilename(filename: string | undefined) {
-  const extension = filename?.split(".").at(-1)?.toLocaleLowerCase();
-
-  switch (extension) {
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "png":
-      return "image/png";
-    case "webp":
-      return "image/webp";
-    case "gif":
-      return "image/gif";
-    case "heic":
-      return "image/heic";
-    case "heif":
-      return "image/heif";
-    default:
-      return undefined;
-  }
-}
-
-function isImageDocument(document: TelegramDocument): boolean {
-  return (
-    document.mime_type?.startsWith("image/") === true ||
-    getImageMimeTypeFromFilename(document.file_name) !== undefined
-  );
-}
-
-function getRichBlocksImageAttachments(
-  blocks: unknown[],
-): TelegramImageAttachment[] {
-  return blocks.flatMap((block): TelegramImageAttachment[] => {
-    if (!isRecord(block)) {
-      return [];
-    }
-
-    const attachments: TelegramImageAttachment[] = [];
-    if (block.type === "photo" && Array.isArray(block.photo)) {
-      const photos = block.photo.filter(
-        (photo): photo is PhotoSize =>
-          isRecord(photo) &&
-          typeof photo.file_id === "string" &&
-          typeof photo.width === "number" &&
-          typeof photo.height === "number",
-      );
-      attachments.push(...getMessageImageAttachments({ photo: photos }));
-    }
-    if (
-      block.type === "document" &&
-      isRecord(block.document) &&
-      typeof block.document.file_id === "string"
-    ) {
-      attachments.push(
-        ...getMessageImageAttachments({
-          document: {
-            file_id: block.document.file_id,
-            mime_type:
-              typeof block.document.mime_type === "string"
-                ? block.document.mime_type
-                : undefined,
-            file_name:
-              typeof block.document.file_name === "string"
-                ? block.document.file_name
-                : undefined,
-          },
-        }),
-      );
-    }
-    if (Array.isArray(block.blocks)) {
-      attachments.push(...getRichBlocksImageAttachments(block.blocks));
-    }
-    if (Array.isArray(block.items)) {
-      attachments.push(...getRichBlocksImageAttachments(block.items));
-    }
-    return attachments;
-  });
-}
-
-function getMessageImageAttachments(
-  message: LlmContextMessage | undefined,
-): TelegramImageAttachment[] {
-  if (!message) {
-    return [];
-  }
-
-  const attachments: TelegramImageAttachment[] = [];
-  const photo = getLargestPhoto(message.photo);
-
-  if (photo) {
-    attachments.push({
-      fileId: photo.file_id,
-      mimeType: "image/jpeg",
-      mediaType: "photo",
-    });
-  }
-
-  if (message.document && isImageDocument(message.document)) {
-    attachments.push({
-      fileId: message.document.file_id,
-      mediaType: "document",
-      mimeType:
-        message.document.mime_type ??
-        getImageMimeTypeFromFilename(message.document.file_name),
-    });
-  }
-
-  if (Array.isArray(message.rich_message?.blocks)) {
-    attachments.push(
-      ...getRichBlocksImageAttachments(message.rich_message.blocks),
-    );
-  }
-
-  return attachments;
 }
 
 function hasImageAttachments(message: LlmContextMessage | undefined): boolean {
@@ -993,6 +734,7 @@ async function formatRegularLlmMessage(
   database: Database,
   message: LlmContextMessage | undefined,
   text?: string,
+  replyToMessageId?: number,
 ): Promise<string | undefined> {
   const content = getLlmMessageContent(
     message,
@@ -1007,7 +749,12 @@ async function formatRegularLlmMessage(
   return formatPromptMessageXml(
     getMessageXmlAttributes(message, "Unknown"),
     content,
-    { forwardedFrom: getForwardedFromXmlAttributes(message) },
+    {
+      forwardedFrom: getForwardedFromXmlAttributes(message),
+      ...(replyToMessageId !== undefined && {
+        reply: { attributes: { id: replyToMessageId } },
+      }),
+    },
   );
 }
 
@@ -1037,12 +784,48 @@ async function formatCurrentLlmMessage(
   );
 }
 
-async function buildRootRequestMessages(
+async function getRememberedReplyChain(
+  database: Database,
+  message: TextMessage,
+  reply: TextMessage | undefined,
+) {
+  const chatId = message.chat?.id;
+  if (!reply || chatId === undefined) return [];
+
+  const topic = getMessageTopicId(message, reply);
+  const chain: MessageMetadata[] = [];
+  let messageId = reply.message_id;
+  try {
+    // The Bot API returns only the immediate parent. Follow stored reply IDs
+    // for the two preceding turns and never cross a topic or follow a cycle.
+    while (chain.length < 3) {
+      const parent = await getRememberedMessage(database, chatId, messageId);
+      if (!parent || parent.thread_id !== topic) break;
+      chain.push(parent);
+      if (
+        parent.reply_to_message_id === undefined ||
+        parent.reply_to_message_id >= messageId
+      )
+        break;
+      messageId = parent.reply_to_message_id;
+    }
+  } catch (error) {
+    logError("Could not read the remembered reply chain", {
+      chatId,
+      messageId,
+      error,
+    });
+  }
+  return chain;
+}
+
+async function buildReplyRequestMessages(
   database: Database,
   message: TextMessage,
   text: string,
   replyContext: LlmContextMessage | undefined,
   imageMessages: LlmContextMessage[] = [message],
+  includeStoredReplyChain = true,
 ): Promise<LlmRequestSourceMessage[]> {
   const currentMessageText = await formatCurrentLlmMessage(
     database,
@@ -1052,54 +835,36 @@ async function buildRootRequestMessages(
     imageMessages,
   );
   const quoteText = getQuoteReplyContextText(message);
-  const replyMessageText =
+  const reply = getActualReply(message);
+  const [storedReply, ...ancestors] = includeStoredReplyChain
+    ? await getRememberedReplyChain(database, message, reply)
+    : [];
+  const deliveredReplyText =
     replyContext && (!quoteText || hasImageAttachments(replyContext))
       ? await formatRegularLlmMessage(
           database,
           replyContext,
           quoteText ? "" : undefined,
+          storedReply?.reply_to_message_id,
         )
       : undefined;
-
-  if (replyMessageText) {
-    return [
-      {
-        text: replyMessageText,
-        message: replyContext,
-        expandReplyAlbum: replyContext === getActualReply(message),
-      },
-      { text: currentMessageText, message, imageMessages },
-    ];
-  }
-
-  return [{ text: currentMessageText, message, imageMessages }];
-}
-
-async function buildThreadRequestMessages(
-  database: Database,
-  message: TextMessage,
-  text: string,
-  replyContext: LlmContextMessage | undefined,
-  imageMessages: LlmContextMessage[] = [message],
-): Promise<LlmRequestSourceMessage[]> {
-  const currentMessageText = await formatCurrentLlmMessage(
-    database,
-    message,
-    text,
-    replyContext,
-    imageMessages,
-  );
-  const replyMessageText = hasImageAttachments(replyContext)
-    ? await formatRegularLlmMessage(database, replyContext, "")
-    : undefined;
+  const replyMessageText =
+    deliveredReplyText ??
+    (!quoteText && storedReply
+      ? formatStoredMessageXml(storedReply)
+      : undefined);
 
   return [
+    ...ancestors.reverse().map((ancestor) => ({
+      text: formatStoredMessageXml(ancestor),
+      message: { message_id: ancestor.message_id },
+    })),
     ...(replyMessageText
       ? [
           {
             text: replyMessageText,
             message: replyContext,
-            expandReplyAlbum: replyContext === getActualReply(message),
+            expandReplyAlbum: replyContext === reply,
           },
         ]
       : []),
@@ -1177,6 +942,7 @@ async function expandReplyAlbum(
 
   try {
     const album = await readMediaGroupMessages(albumId, {
+      database: ctx.database,
       chatId: ctx.chat.id,
     });
     const siblings = await Promise.all(
@@ -1868,12 +1634,100 @@ function getReplyDeliveryOptions(
 
 type TelegramAbortSignal = Parameters<Context["api"]["sendRichMessage"]>[3];
 
+type DeliveredThread = Omit<CreateThread, "message_id">;
+type PendingDelivery = Promise<{ message_id: number }>;
+const pendingThreadDeliveries = new WeakMap<
+  Database,
+  Map<number, Set<PendingDelivery>>
+>();
+const THREAD_DELIVERY_WAIT_MS = 1_000;
+
+async function sendAndLinkThread<T extends { message_id: number }>(
+  database: Database,
+  thread: DeliveredThread | undefined,
+  send: () => Promise<T>,
+): Promise<T> {
+  if (!thread?.response_id) return send();
+
+  let chats = pendingThreadDeliveries.get(database);
+  if (!chats) {
+    chats = new Map();
+    pendingThreadDeliveries.set(database, chats);
+  }
+  let pending = chats.get(thread.chat_id);
+  if (!pending) {
+    pending = new Set();
+    chats.set(thread.chat_id, pending);
+  }
+
+  const delivery = (async () => {
+    const sent = await send();
+    // Telegram can return zero for a message that is only scheduled.
+    if (sent.message_id > 0) {
+      try {
+        await saveThread(database, { ...thread, message_id: sent.message_id });
+      } catch (error) {
+        logError("Failed to link delivered message to its checkpoint", {
+          messageId: sent.message_id,
+          responseId: thread.response_id,
+          error,
+        });
+      }
+    }
+    return sent;
+  })();
+  pending.add(delivery);
+  try {
+    return await delivery;
+  } finally {
+    pending.delete(delivery);
+    if (pending.size === 0) chats.delete(thread.chat_id);
+  }
+}
+
+async function getDeliveredReplyThread(
+  database: Database,
+  chatId: number,
+  reply: TextMessage,
+  botId: number,
+): Promise<Thread | undefined> {
+  if (reply.message_id <= 0) return undefined;
+  const key = { chat_id: chatId, message_id: reply.message_id };
+  // Snapshot before the read so a delivery finishing during the lookup is
+  // covered by either the lookup or its pending confirmation.
+  const pending = isDirectReplyToBot(reply, botId)
+    ? [...(pendingThreadDeliveries.get(database)?.get(chatId) ?? [])]
+    : [];
+  const thread = await getThread(database, key);
+  if (thread?.response_id || !pending.length) return thread;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const matched = await Promise.race([
+      Promise.any(
+        pending.map(async (delivery) => {
+          if ((await delivery).message_id !== reply.message_id)
+            throw new Error("Unrelated Telegram delivery");
+          return true;
+        }),
+      ).catch(() => false),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), THREAD_DELIVERY_WAIT_MS);
+      }),
+    ]);
+    return matched ? ((await getThread(database, key)) ?? thread) : thread;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendRichMarkdownResponse(
   ctx: Context,
   message: TextMessage,
   response: string | FormattedLlmResponse,
   replyMessageId?: number | null,
   signal?: AbortSignal,
+  thread?: DeliveredThread,
 ): Promise<SentRichMarkdownMessage[]> {
   if (!ctx.chat) {
     return [];
@@ -1900,16 +1754,17 @@ async function sendRichMarkdownResponse(
       uploads,
     );
     signal?.throwIfAborted();
-    const sentMessage = await ctx.api.sendRichMessage(
-      ctx.chat.id,
-      {
-        markdown: chunk,
-        ...(media.length > 0 ? { media } : {}),
-      },
-      {
-        ...getReplyDeliveryOptions(message, replyMessageId),
-      },
-      signal as unknown as TelegramAbortSignal,
+    const chatId = ctx.chat.id;
+    const sentMessage = await sendAndLinkThread(ctx.database, thread, () =>
+      ctx.api.sendRichMessage(
+        chatId,
+        {
+          markdown: chunk,
+          ...(media.length > 0 ? { media } : {}),
+        },
+        getReplyDeliveryOptions(message, replyMessageId),
+        signal as unknown as TelegramAbortSignal,
+      ),
     );
 
     sentMessages.push({
@@ -1971,6 +1826,45 @@ async function buildGuestArticleResult(
   };
 }
 
+async function answerGuestQuery(
+  ctx: Context,
+  message: TextMessage,
+  result: Parameters<Context["answerGuestQuery"]>[0],
+) {
+  const sent = await ctx.answerGuestQuery(result);
+  const chat = message.chat;
+  // Only supergroup inline IDs refer to the same message for every viewer.
+  if (chat?.type !== "supergroup" || chat.id === undefined) return sent;
+
+  const topic = getMessageTopicId(message, getActualReply(message));
+  const messageId = getGuestInlineMessageId({
+    inline_message_id: sent.inline_message_id,
+    chat_id: chat.id,
+    conversation_key: getGuestConversationKey(message, topic) ?? null,
+    caller_id: message.sender_chat?.id ?? message.from?.id ?? null,
+  });
+  if (messageId === undefined || result.type !== "article") return sent;
+
+  const content = result.input_message_content;
+  await rememberTelegramMessage(ctx.database, {
+    message_id: messageId,
+    chat: { ...chat, id: chat.id, type: chat.type },
+    from: ctx.me,
+    date: Math.floor(Date.now() / 1_000),
+    reply_to_message: { message_id: message.message_id },
+    ...(topic !== undefined && {
+      message_thread_id: topic,
+      is_topic_message: true,
+    }),
+    ...("rich_message" in content
+      ? { rich_message: content.rich_message }
+      : {
+          text: "message_text" in content ? content.message_text : result.title,
+        }),
+  });
+  return sent;
+}
+
 async function sendGuestLlmResponse(
   ctx: Context,
   message: TextMessage,
@@ -1999,7 +1893,7 @@ async function sendGuestLlmResponse(
   );
 
   try {
-    const sentGuestMessage = await ctx.answerGuestQuery(result);
+    const sentGuestMessage = await answerGuestQuery(ctx, message, result);
     return {
       sentMessages: [],
       responseReferences: [
@@ -2034,7 +1928,9 @@ async function sendGuestMarkdownResponse(
   richMarkdown: string,
 ): Promise<void> {
   try {
-    await ctx.answerGuestQuery(
+    await answerGuestQuery(
+      ctx,
+      message,
       await buildGuestArticleResult(ctx.database, message, richMarkdown),
     );
   } catch (error) {
@@ -2049,7 +1945,7 @@ async function sendGuestTextResponse(
   text: string,
 ): Promise<void> {
   try {
-    await ctx.answerGuestQuery({
+    await answerGuestQuery(ctx, message, {
       type: "article",
       id: `guest-${message.message_id}`,
       title: "Laylo",
@@ -2182,51 +2078,6 @@ async function saveContinuationMessageThread(
   }
 }
 
-async function saveRecoveredResponseThread(
-  ctx: Context,
-  chatId: number,
-  message: TextMessage,
-  threadId: number,
-  agent: AgentDefinition,
-  agentName: string,
-  llmResponse: LlmResponse,
-  sentMessages: Array<{ message_id: number }>,
-  saveOriginalMessageThread: boolean,
-): Promise<void> {
-  if (!llmResponse.response_id) {
-    return;
-  }
-
-  try {
-    if (saveOriginalMessageThread) {
-      await saveThread(ctx.database, {
-        chat_id: chatId,
-        message_id: message.message_id,
-        thread_id: threadId,
-        response_id: llmResponse.response_id,
-        agent_id: agent.id,
-        agent_name: agentName,
-      });
-    }
-
-    for (const sentMessage of sentMessages) {
-      await createThread(ctx.database, {
-        chat_id: chatId,
-        message_id: sentMessage.message_id,
-        thread_id: threadId,
-        response_id: llmResponse.response_id,
-        agent_id: agent.id,
-        agent_name: agentName,
-      });
-    }
-  } catch (error) {
-    logError("Failed to save recovered error response thread:", {
-      responseId: llmResponse.response_id,
-      error,
-    });
-  }
-}
-
 async function sendRecoveredErrorResponse(
   ctx: Context,
   chatId: number,
@@ -2272,15 +2123,22 @@ async function sendRecoveredErrorResponse(
       ? []
       : [getErrorDetails(error)],
   });
-  let sentMessages: SentRichMarkdownMessage[];
+  const thread: DeliveredThread = {
+    chat_id: chatId,
+    thread_id: threadId,
+    response_id: llmResponse.response_id,
+    agent_id: agent.id,
+    agent_name: agentName,
+  };
 
   try {
-    sentMessages = await sendRichMarkdownResponse(
+    await sendRichMarkdownResponse(
       ctx,
       message,
       formattedResponse,
       undefined,
       signal,
+      thread,
     );
   } catch (deliveryError) {
     if (!isUnavailableRichMessagePhotoError(deliveryError)) {
@@ -2290,7 +2148,7 @@ async function sendRecoveredErrorResponse(
     logError("Recovered response still contained unavailable image media", {
       error: deliveryError,
     });
-    sentMessages = await sendRichMarkdownResponse(
+    await sendRichMarkdownResponse(
       ctx,
       message,
       {
@@ -2303,20 +2161,21 @@ async function sendRecoveredErrorResponse(
       },
       undefined,
       signal,
+      thread,
     );
   }
 
-  await saveRecoveredResponseThread(
-    ctx,
-    chatId,
-    message,
-    threadId,
-    agent,
-    agentName,
-    llmResponse,
-    sentMessages,
-    saveOriginalMessageThread,
-  );
+  if (saveOriginalMessageThread) {
+    await saveContinuationMessageThread(
+      ctx,
+      chatId,
+      message.message_id,
+      threadId,
+      agent,
+      agentName,
+      llmResponse.response_id,
+    );
+  }
 }
 
 async function safelyNamePrivateThread(
@@ -2413,7 +2272,7 @@ async function trySteerChatRequest(
     await createCreditCharge(ctx, false)("request");
     const request = await buildLlmRequestInputs(
       ctx,
-      await buildThreadRequestMessages(
+      await buildReplyRequestMessages(
         ctx.database,
         message,
         text,
@@ -2762,22 +2621,26 @@ async function handleChatRequest(
           return count;
         },
         send: async (segments) => {
-          const sentMessage = await ctx.api.sendRichMessage(
-            chatId,
+          await sendAndLinkThread(
+            ctx.database,
             {
-              markdown: normalizeRichMarkdown(formatProgressSegments(segments)),
+              chat_id: chatId,
+              thread_id: threadId,
+              response_id: progressResponseId,
+              agent_id: agent.id,
+              agent_name: agentName,
             },
-            getReplyDeliveryOptions(message, undefined),
-            taskAbortController.signal as unknown as TelegramAbortSignal,
-          );
-          await saveContinuationMessageThread(
-            ctx,
-            chatId,
-            sentMessage.message_id,
-            threadId,
-            agent,
-            agentName,
-            progressResponseId,
+            () =>
+              ctx.api.sendRichMessage(
+                chatId,
+                {
+                  markdown: normalizeRichMarkdown(
+                    formatProgressSegments(segments),
+                  ),
+                },
+                getReplyDeliveryOptions(message, undefined),
+                taskAbortController.signal as unknown as TelegramAbortSignal,
+              ),
           );
         },
         onError: (error) =>
@@ -2816,7 +2679,7 @@ async function handleChatRequest(
           if (responseId) {
             const request = await buildLlmRequestInputs(
               ctx,
-              await buildThreadRequestMessages(
+              await buildReplyRequestMessages(
                 ctx.database,
                 message,
                 text,
@@ -2844,7 +2707,7 @@ async function handleChatRequest(
                   forwardBatch,
                 )
               : (options.requestMessages ??
-                  (await buildRootRequestMessages(
+                  (await buildReplyRequestMessages(
                     ctx.database,
                     message,
                     text,
@@ -2889,7 +2752,6 @@ async function handleChatRequest(
       return;
     }
 
-    const sentMessages: Array<{ message_id: number }> = [];
     const responseReplyMessageId = options.routeModel
       ? message.message_id
       : llmResponse.replyMessageId;
@@ -2907,14 +2769,20 @@ async function handleChatRequest(
       ].join("\n\n");
     }
 
-    sentMessages.push(
-      ...(await sendRichMarkdownResponse(
-        ctx,
-        message,
-        formattedResponse,
-        responseReplyMessageId,
-        taskAbortController.signal,
-      )),
+    const deliveredThread: DeliveredThread = {
+      chat_id: chatId,
+      thread_id: threadId,
+      response_id: llmResponse.response_id,
+      agent_id: agent.id,
+      agent_name: agentName,
+    };
+    await sendRichMarkdownResponse(
+      ctx,
+      message,
+      formattedResponse,
+      responseReplyMessageId,
+      taskAbortController.signal,
+      deliveredThread,
     );
 
     responseSent = true;
@@ -2924,24 +2792,9 @@ async function handleChatRequest(
     }
 
     await saveThread(ctx.database, {
-      chat_id: chatId,
+      ...deliveredThread,
       message_id: message.message_id,
-      thread_id: threadId,
-      response_id: llmResponse.response_id,
-      agent_id: agent.id,
-      agent_name: agentName,
     });
-
-    for (const sentMessage of sentMessages) {
-      await createThread(ctx.database, {
-        chat_id: chatId,
-        message_id: sentMessage.message_id,
-        thread_id: threadId,
-        response_id: llmResponse.response_id,
-        agent_id: agent.id,
-        agent_name: agentName,
-      });
-    }
   } catch (error) {
     taskStatus =
       taskAbortController.signal.aborted || isAbortError(error)
@@ -2966,18 +2819,20 @@ async function handleChatRequest(
         ? `Canceled. Resume: ${getResumeCommand(message.message_id)}`
         : "Canceled.";
 
-      const sentMessage = await ctx.reply(canceledResponse, {
-        ...linkPreviewOptions,
-        ...getReplyDeliveryOptions(message, undefined),
-      });
-      await saveContinuationMessageThread(
-        ctx,
-        chatId,
-        sentMessage.message_id,
-        threadId,
-        activeAgent,
-        activeAgentName,
-        progressResponseId,
+      await sendAndLinkThread(
+        ctx.database,
+        {
+          chat_id: chatId,
+          thread_id: threadId,
+          response_id: progressResponseId,
+          agent_id: activeAgent.id,
+          agent_name: activeAgentName,
+        },
+        () =>
+          ctx.reply(canceledResponse, {
+            ...linkPreviewOptions,
+            ...getReplyDeliveryOptions(message, undefined),
+          }),
       );
       return;
     }
@@ -3025,7 +2880,7 @@ async function handleChatRequest(
       }
     }
 
-    const sentMessages = await sendRichMarkdownResponse(
+    await sendRichMarkdownResponse(
       ctx,
       message,
       formatModelFailureResponse(
@@ -3035,18 +2890,15 @@ async function handleChatRequest(
         pendingProgress,
       ),
       null,
+      undefined,
+      {
+        chat_id: chatId,
+        thread_id: threadId,
+        response_id: progressResponseId,
+        agent_id: activeAgent.id,
+        agent_name: activeAgentName,
+      },
     );
-    for (const sentMessage of sentMessages) {
-      await saveContinuationMessageThread(
-        ctx,
-        chatId,
-        sentMessage.message_id,
-        threadId,
-        activeAgent,
-        activeAgentName,
-        progressResponseId,
-      );
-    }
     await options.onUnhandledError?.();
   } finally {
     steering.close();
@@ -3121,10 +2973,12 @@ async function getGuestReplyThread(
 
   // Only supergroups have shared message IDs between guest callers and the bot.
   if (ctx.chat.type === "supergroup") {
-    const groupThread = await getThread(ctx.database, {
-      chat_id: chatId,
-      message_id: reply.message_id,
-    });
+    const groupThread = await getDeliveredReplyThread(
+      ctx.database,
+      chatId,
+      reply,
+      ctx.me.id,
+    );
     // Older guest rows may have come from timestamp guesses. Member delivery
     // records an agent name; guest delivery must use the exact scoped links.
     if (
@@ -3293,27 +3147,17 @@ async function handleGuestChatRequest(
     const responseId = getThreadResponseId(thread);
     const agentTools = guestAgent.tools;
     const toolContext = getLlmToolContext(chatId, message);
-    const request = responseId
-      ? await buildLlmRequestInputs(
-          ctx,
-          await buildThreadRequestMessages(
-            ctx.database,
-            message,
-            text,
-            replyContext,
-            imageMessages,
-          ),
-        )
-      : await buildLlmRequestInputs(
-          ctx,
-          await buildRootRequestMessages(
-            ctx.database,
-            message,
-            text,
-            replyContext,
-            imageMessages,
-          ),
-        );
+    const request = await buildLlmRequestInputs(
+      ctx,
+      await buildReplyRequestMessages(
+        ctx.database,
+        message,
+        text,
+        replyContext,
+        imageMessages,
+        ctx.chat.type === "supergroup",
+      ),
+    );
     let llmResponse = await requestLlm(
       request,
       agentTools,
@@ -3504,6 +3348,7 @@ async function sendProactiveAgentResponse(
   const reply = getActualReply(textMessage);
   const threadId = getMessageTopicId(textMessage, reply);
   const messages = await readLastMessages(PROACTIVE_CONTEXT_MESSAGE_COUNT, {
+    database: ctx.database,
     chatId,
     messageId: message.message_id,
     threadId: getMessageTopicScope(textMessage, reply),
@@ -3714,10 +3559,12 @@ chatComposer.on("message", async (ctx, next) => {
     ? ctx.chat.type !== "private" &&
       (reply.guest_bot_caller_user || reply.guest_bot_caller_chat)
       ? await getGuestReplyThread(ctx, message, reply)
-      : await getThread(ctx.database, {
-          chat_id: ctx.chat.id,
-          message_id: reply.message_id,
-        })
+      : await getDeliveredReplyThread(
+          ctx.database,
+          ctx.chat.id,
+          reply,
+          ctx.me.id,
+        )
     : undefined;
   // Only DMs inherit history without a reply. A forum topic scopes tools and
   // delivery, but does not make separate group requests one conversation.

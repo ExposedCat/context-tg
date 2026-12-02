@@ -1,9 +1,12 @@
 import { test } from "bun:test";
-import { deepStrictEqual, ok, strictEqual } from "node:assert";
-import { Api, Context as GrammyContext } from "grammy";
+import { deepStrictEqual, ok, rejects, strictEqual } from "node:assert";
+import { Api, Context as GrammyContext, type Transformer } from "grammy";
 import type { MessageEntity } from "grammy/types";
 import type { Context } from "../bot.ts";
 
+const TEST_EMBEDDING = Buffer.from(new Float32Array([1, 0]).buffer).toString(
+  "base64",
+);
 const TEST_ENV = {
   BOT_TOKEN: "test",
   ADMIN_ID: "1",
@@ -26,10 +29,12 @@ const [
   { assembleMessageSearchWindows },
   {
     containsExactPhrase,
+    createMessageIndexTransformer,
     formatRememberedMessageContent,
     fuseRankedMessageLists,
     messagesComposer,
     setIndexedTextMessageHandler,
+    waitForMessageIndexes,
   },
   { formatMessageContextJson },
   { initDatabase },
@@ -107,6 +112,7 @@ test("semantic search retries embeddings with the fallback key and the same mode
 });
 
 test("slash commands are indexed and reindexed without triggering automatic responses", async () => {
+  const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
   const indexed: MessageMetadata[] = [];
   const triggered: number[] = [];
@@ -116,10 +122,10 @@ test("slash commands are indexed and reindexed without triggering automatic resp
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`) {
       embedded.push(...body.input);
-      return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
     }
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
-    if (url.endsWith("/points")) {
+    if (url.endsWith("/points?wait=true")) {
       indexed.push(body.points[0].payload);
     }
     return Response.json({ result: { payload_schema: {} } });
@@ -134,6 +140,13 @@ test("slash commands are indexed and reindexed without triggering automatic resp
       caption?: string;
       entities?: MessageEntity[];
       caption_entities?: MessageEntity[];
+      via_bot?: {
+        id: number;
+        is_bot: true;
+        first_name: string;
+        username: string;
+      };
+      voice?: { file_id: string; file_unique_id: string; duration: number };
       edited?: boolean;
       expectedText?: string;
     }> = [
@@ -162,6 +175,19 @@ test("slash commands are indexed and reindexed without triggering automatic resp
         edited: true,
         expectedText: "edited art (use danbooru)",
       },
+      {
+        via_bot: {
+          id: 33,
+          is_bot: true,
+          first_name: "Inline bot",
+          username: "inline_bot",
+        },
+        text: "A sent inline result",
+      },
+      {
+        voice: { file_id: "voice-file", file_unique_id: "voice", duration: 12 },
+        expectedText: "[voice]",
+      },
     ];
     let nextCalls = 0;
     for (const [index, entry] of cases.entries()) {
@@ -181,15 +207,12 @@ test("slash commands are indexed and reindexed without triggering automatic resp
         new Api("test"),
         {} as Context["me"],
       ) as Context;
+      ctx.database = database;
       await messagesComposer.middleware()(ctx, async () => {
         // A downstream command handler may consume the update.
         nextCalls++;
       });
-      // Indexing runs in the background; wait for the mocked upsert to finish.
-      for (let attempt = 0; attempt < 100; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        if (indexed.length === index + 1) break;
-      }
+      await waitForMessageIndexes(database, ctx.chat?.id ?? 0);
       strictEqual(indexed.length, index + 1);
       const expected = entry.expectedText ?? entry.text ?? entry.caption;
       strictEqual(indexed[index].text, expected);
@@ -198,23 +221,28 @@ test("slash commands are indexed and reindexed without triggering automatic resp
     strictEqual(nextCalls, cases.length);
     strictEqual(embedded.length, cases.length);
     deepStrictEqual(triggered, [6, 7, 8]);
+    deepStrictEqual(indexed.at(-1)?.media, [
+      { type: "voice", file_id: "voice-file", duration: 12 },
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
     setIndexedTextMessageHandler(async () => {});
+    await database.destroy();
   }
 });
 
 test("indexing preserves ordinary group reply parents and scopes only real topics", async () => {
+  const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
   const indexed: MessageMetadata[] = [];
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`) {
-      return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
     }
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
-    if (url.endsWith("/points")) indexed.push(body.points[0].payload);
+    if (url.endsWith("/points?wait=true")) indexed.push(body.points[0].payload);
     return Response.json({ result: { payload_schema: {} } });
   }) as typeof fetch;
   setIndexedTextMessageHandler(async () => {});
@@ -296,11 +324,9 @@ test("indexing preserves ordinary group reply parents and scopes only real topic
         new Api("test"),
         {} as Context["me"],
       ) as Context;
+      ctx.database = database;
       await messagesComposer.middleware()(ctx, async () => {});
-      for (let attempt = 0; attempt < 100; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        if (indexed.length === index + 1) break;
-      }
+      await waitForMessageIndexes(database, ctx.chat?.id ?? 0);
       strictEqual(indexed.length, index + 1);
       strictEqual(indexed[index].reply_to_message_id, test.expectedReply);
       strictEqual(indexed[index].thread_id, test.expectedTopic);
@@ -308,6 +334,7 @@ test("indexing preserves ordinary group reply parents and scopes only real topic
   } finally {
     globalThis.fetch = originalFetch;
     setIndexedTextMessageHandler(async () => {});
+    await database.destroy();
   }
 });
 
@@ -454,6 +481,198 @@ test("remembered image documents render as reusable document Markdown", async ()
   }
 });
 
+test("Telegram sends and edits appear in history and search, including rich images during an embedding outage", async () => {
+  const { executeReadLastMessages, executeSearchChat } = await import(
+    "./llm-tools/chat.ts"
+  );
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const chat = {
+    id: -1000000000001,
+    type: "supergroup",
+    title: "Test",
+    is_forum: true,
+  };
+  const bot = { id: 42, is_bot: true, first_name: "Laylo" };
+  const user = { id: 7, is_bot: false, first_name: "User" };
+  const points = new Map<
+    string,
+    { id: string; vector: unknown; payload: MessageMetadata }
+  >();
+  const parent = { message_id: 7, date: 1, chat, from: user, text: "Prompt" };
+  const sent = {
+    message_id: 21,
+    date: 2,
+    chat,
+    from: bot,
+    reply_to_message: parent,
+    rich_message: {
+      blocks: [
+        { type: "paragraph", text: "Cheese diagram" },
+        {
+          type: "photo",
+          photo: [{ file_id: "returned-photo", width: 100, height: 100 }],
+        },
+      ],
+    },
+  };
+  let embeddingsAvailable = false;
+  let qdrantReadsAvailable = true;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/embeddings")) {
+      return embeddingsAvailable
+        ? Response.json({
+            data: [{ index: 0, embedding: TEST_EMBEDDING }],
+          })
+        : Response.json(
+            { error: { message: "No embeddings today" } },
+            { status: 400 },
+          );
+    }
+    ok(url.startsWith(TEST_ENV.QDRANT_URL));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (url.endsWith("/points?wait=true")) {
+      for (const point of body.points) points.set(point.id, point);
+    }
+    if (url.endsWith("/points/delete?wait=true")) {
+      for (const id of body.points) points.delete(id);
+    }
+    if (url.endsWith("/points/scroll")) {
+      if (!qdrantReadsAvailable)
+        return new Response("Offline", { status: 503 });
+      const result = [...points.values()].filter(({ payload }) =>
+        body.filter.must.every(
+          (condition: {
+            key: keyof MessageMetadata;
+            match?: { value?: unknown; text?: string; any?: number[] };
+            range?: { lte?: number; gt?: number };
+          }) => {
+            const value = payload[condition.key];
+            if (condition.match?.any)
+              return condition.match.any.includes(Number(value));
+            if (condition.match?.text)
+              return String(value).includes(condition.match.text);
+            if (condition.range?.lte !== undefined)
+              return Number(value) <= condition.range.lte;
+            if (condition.range?.gt !== undefined)
+              return Number(value) > condition.range.gt;
+            return condition.match?.value === value;
+          },
+        ),
+      );
+      return Response.json({ result: { points: result } });
+    }
+    return Response.json({ result: { payload_schema: {} } });
+  }) as typeof fetch;
+  const api = new Api("test");
+  api.config.use((async (_prev, method, payload) => {
+    if (method === "sendRichMessage") return { ok: true, result: sent };
+    if (method === "editMessageText") {
+      return {
+        ok: true,
+        result: {
+          ...sent,
+          edit_date: 3,
+          message_thread_id: 4,
+          is_topic_message: true,
+          rich_message: undefined,
+          text: "Edited answer",
+        },
+      };
+    }
+    if (method === "sendMessage") {
+      if (payload && "ephemeral_message_parameters" in payload) {
+        return {
+          ok: true,
+          result: { ...sent, message_id: 22, text: "Private" },
+        };
+      }
+      return { ok: false, error_code: 403, description: "Not sent" };
+    }
+    strictEqual(method, "deleteMessage");
+    return { ok: true, result: true };
+  }) as Transformer);
+  api.config.use(createMessageIndexTransformer(database));
+
+  const context = {
+    chatId: chat.id,
+    threadId: 4,
+    messageId: 23,
+    replyMessageId: 7,
+  };
+  const history = async () =>
+    JSON.parse(
+      String(
+        await executeReadLastMessages(
+          { count: 10, target: "topic_thread" },
+          context,
+          { database },
+        ),
+      ),
+    );
+  try {
+    await api.sendRichMessage(
+      chat.id,
+      { markdown: "Cheese diagram" },
+      { message_thread_id: 4 },
+    );
+    await waitForMessageIndexes(database, chat.id);
+    const point = [...points.values()][0];
+    ok(point);
+    deepStrictEqual(point.vector, {});
+    strictEqual(point.payload.thread_id, 4);
+    strictEqual(point.payload.reply_to_message_id, 7);
+    strictEqual(point.payload.media?.[0]?.file_id, "returned-photo");
+    const [reply] = await history();
+    strictEqual(reply.sender_id, bot.id);
+    ok(reply.text.includes("Cheese diagram"));
+    ok(reply.text.includes("tg://photo?id=image_"));
+    deepStrictEqual(reply.media, [{ type: "photo" }]);
+    const windows = JSON.parse(
+      String(
+        await executeSearchChat(
+          { queries: ["Cheese diagram"], target: "topic_thread" },
+          context,
+          { database },
+        ),
+      ),
+    );
+    deepStrictEqual(windows[0]?.anchor_ids, [21]);
+    strictEqual(windows[0]?.messages[0]?.text, reply.text);
+
+    qdrantReadsAvailable = false;
+    deepStrictEqual(await history(), [reply]);
+    qdrantReadsAvailable = true;
+    embeddingsAvailable = true;
+    await api.editMessageText(chat.id, 21, "Edited answer");
+    strictEqual((await history())[0]?.text, "Edited answer");
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual([...points.values()][0]?.vector, [1, 0]);
+
+    await api.sendMessage(chat.id, "Private", {
+      ephemeral_message_parameters: { receiver_user_id: user.id },
+    });
+    await rejects(api.sendMessage(chat.id, "Failed"));
+    await api.deleteMessage(chat.id, 21);
+    deepStrictEqual(await history(), []);
+    await waitForMessageIndexes(database, chat.id);
+    strictEqual(points.size, 0);
+    const journal = await database
+      .selectFrom("message_journal")
+      .selectAll()
+      .execute();
+    deepStrictEqual(
+      journal.map(({ message_id, payload }) => [message_id, payload]),
+      [[21, null]],
+    );
+  } finally {
+    await waitForMessageIndexes(database, chat.id);
+    globalThis.fetch = originalFetch;
+    await database.destroy();
+  }
+});
+
 test("message context output marks the requested target", () => {
   const output = JSON.parse(
     formatMessageContextJson(
@@ -576,7 +795,7 @@ test("forum General topic history excludes other topics unless the whole chat is
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`)
-      return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
     if (body?.filter) filters.push(body.filter);
     if (url.endsWith("/points/search"))

@@ -8,10 +8,11 @@ import {
   type MessageSearchWindow,
   searchMessageWindows,
 } from "../message-search.ts";
-import type {
-  MessageMetadata,
-  MessageSearchResult,
-  MessageThreadScope,
+import {
+  type MessageMetadata,
+  type MessageSearchResult,
+  type MessageThreadScope,
+  waitForMessageIndexes,
 } from "../messages.ts";
 import type { FunctionToolRunner, LlmToolContext } from "./types.ts";
 import {
@@ -66,7 +67,7 @@ export const searchChatToolDefinition = {
   type: "function",
   name: "search_chat",
   description:
-    "Find remembered messages by meaning and wording. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown with any caption. Pass the exact ID to read_image to inspect one. Album messages share media_group_id. Stickers appear as [sticker EMOJI].",
+    "Find remembered Telegram messages, including the bot's replies, by meaning and wording. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass the exact ID to read_image to inspect one. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
   parameters: {
     type: "object",
     properties: {
@@ -120,7 +121,7 @@ export const readLastMessagesToolDefinition = {
       count: {
         type: "number",
         description:
-          "How many recent messages to read back from the anchor message. Maximum is 300.",
+          "How many recent messages to read, up to and including the message that started this request. Maximum is 300.",
         minimum: 1,
         maximum: MAX_LAST_MESSAGES_COUNT,
       },
@@ -217,6 +218,10 @@ function formatMessageData(
     data.reply_to_id = message.reply_to_message_id;
   }
 
+  if (message.media) {
+    data.media = message.media.map(({ file_id: _, ...media }) => media);
+  }
+
   if ("score" in message) {
     data.score = message.score;
   }
@@ -276,7 +281,11 @@ export function formatMessageContextJson(
   );
 }
 
-export const executeSearchChat: FunctionToolRunner = async (args, context) => {
+export const executeSearchChat: FunctionToolRunner = async (
+  args,
+  context,
+  options,
+) => {
   const missingContext = getMissingContextResponse("search chat", context);
   if (missingContext || !context) {
     return missingContext ?? "";
@@ -290,16 +299,20 @@ export const executeSearchChat: FunctionToolRunner = async (args, context) => {
         (phrase): phrase is string => typeof phrase === "string",
       )
     : [];
-  const results = await searchMessageWindows({
-    queries,
-    exactPhrases,
-    from: getOptionalDate(args?.from),
-    to: getOptionalDate(args?.to),
-    chatId: context.chatId,
-    threadId: getTargetThreadId(args?.target, context),
-    senderId: getFiniteNumber(args?.sender_id),
-    limit: 6,
-  });
+  await waitForMessageIndexes(options?.database, context.chatId);
+  const results = await searchMessageWindows(
+    {
+      queries,
+      exactPhrases,
+      from: getOptionalDate(args?.from),
+      to: getOptionalDate(args?.to),
+      chatId: context.chatId,
+      threadId: getTargetThreadId(args?.target, context),
+      senderId: getFiniteNumber(args?.sender_id),
+      limit: 6,
+    },
+    options?.database,
+  );
 
   return formatSearchWindowsJson(results);
 };
@@ -307,6 +320,7 @@ export const executeSearchChat: FunctionToolRunner = async (args, context) => {
 export const executeGetMessageContext: FunctionToolRunner = async (
   args,
   context,
+  options,
 ) => {
   const missingContext = getMissingContextResponse(
     "get message context",
@@ -325,6 +339,7 @@ export const executeGetMessageContext: FunctionToolRunner = async (
 
   const radius = parseRadius(args?.radius);
   const messages = await readMessageWindow({
+    database: options?.database,
     chatId: context.chatId,
     anchorMessageId: messageId,
     before: radius,
@@ -338,6 +353,7 @@ export const executeGetMessageContext: FunctionToolRunner = async (
 export const executeReadLastMessages: FunctionToolRunner = async (
   args,
   context,
+  options,
 ) => {
   const missingContext = getMissingContextResponse(
     "read last messages",
@@ -347,10 +363,11 @@ export const executeReadLastMessages: FunctionToolRunner = async (
     return missingContext ?? "";
   }
 
-  const anchorMessageId = context.replyMessageId;
+  const anchorMessageId = context.messageId;
   const messages = await readLastMessages(parseCount(args?.count), {
+    database: options?.database,
     chatId: context.chatId,
-    ...(anchorMessageId !== undefined ? { messageId: anchorMessageId } : {}),
+    ...(anchorMessageId > 0 ? { messageId: anchorMessageId } : {}),
     threadId: getTargetThreadId(args?.target, context),
   });
 

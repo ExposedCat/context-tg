@@ -1728,6 +1728,9 @@ test("tool rounds continue past four and credit exhaustion is a normal tool fail
 
 test("search retries expose only the final result or exhausted error to the agent", async () => {
   setLlmDeploymentName("big", "test-model");
+  const embedding = Buffer.from(new Float32Array([1, 0]).buffer).toString(
+    "base64",
+  );
   const originalFetch = globalThis.fetch;
   try {
     for (const recover of [true, false]) {
@@ -1747,7 +1750,7 @@ test("search retries expose only the final result or exhausted error to the agen
           return Response.json({ result: { payload_schema: {}, points: [] } });
         }
         if (url.startsWith(TEST_ENV.EMBEDDER_BASE_URL)) {
-          return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+          return Response.json({ data: [{ index: 0, embedding }] });
         }
         ok(url.startsWith(TEST_ENV.LLM_BASE_URL), `Unexpected request: ${url}`);
         requests.push(JSON.parse(String(init?.body)));

@@ -3,12 +3,17 @@ import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { Api, Context as GrammyContext } from "grammy";
 import type { Context } from "../bot.ts";
 
+const TEST_EMBEDDING = Buffer.from(new Float32Array([1, 0]).buffer).toString(
+  "base64",
+);
 Bun.env.LLM_STREAMING = "false";
 const { chatComposer } = await import("./chat.ts");
 const { initDatabase } = await import("./database.ts");
 const { setLlmDeploymentName } = await import("./llm-deployments.ts");
+const { saveMessageForIndexing } = await import("./message-journal.ts");
+const { waitForMessageIndexes } = await import("./messages.ts");
 const { countTextTokens, TOKENS_PER_CREDIT } = await import("./text-tokens.ts");
-const { migrateThreads, saveThread } = await import("./threads.ts");
+const { getThread, migrateThreads, saveThread } = await import("./threads.ts");
 const { getUsageStatus, handleUsageCommand } = await import("./usage.ts");
 
 type Message = NonNullable<Context["message"]>;
@@ -97,6 +102,12 @@ async function fixture() {
     };
   };
   globalThis.fetch = (async (url, init) => {
+    if (String(url) === `${Bun.env.EMBEDDER_BASE_URL}/embeddings`) {
+      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
+    }
+    if (String(url).startsWith(Bun.env.QDRANT_URL ?? "")) {
+      return Response.json({ result: { payload_schema: {} } });
+    }
     strictEqual(String(url), `${Bun.env.LLM_BASE_URL}/responses`);
     requests.push(JSON.parse(String(init?.body)));
     return Response.json({
@@ -170,6 +181,7 @@ async function fixture() {
       return responseId;
     },
     async close() {
+      await waitForMessageIndexes(database, group.id);
       globalThis.fetch = originalFetch;
       setLlmDeploymentName("big", "");
       await database.destroy();
@@ -191,6 +203,145 @@ test("guest replies use exact IDs even when content is edited and delivery IDs a
     // No incrementing of a trigger ID or matching the identical answer text.
     await f.send({ ...dm(170), reply_to_message: parent(101, "560") }, null);
   } finally {
+    await f.close();
+  }
+});
+
+test("a reply to the bot includes the delivered message and its chain despite a stale checkpoint", async () => {
+  const f = await fixture();
+  try {
+    const checkpoint = await f.send(
+      { ...groupMessage(20, 7), text: "laylo earlier question about cheese" },
+      null,
+      "Older model context",
+      false,
+    );
+    await saveThread(f.database, {
+      chat_id: group.id,
+      message_id: 32,
+      thread_id: 20,
+      response_id: checkpoint,
+      agent_id: "normal",
+    });
+    const firstAnswer = "У бри уже есть своя культура.";
+    const secondAnswer = "Запах может исходить от негерметичной упаковки.";
+    for (const [id, sender, text, replyTo] of [
+      [30, bot, firstAnswer, 20],
+      [31, alice, "Что это за ответ", 30],
+      [32, bot, secondAnswer, 31],
+    ] as const) {
+      await saveMessageForIndexing(
+        f.database,
+        group.id,
+        id,
+        {
+          chat_id: group.id,
+          message_id: id,
+          sender_id: sender.id,
+          sender_name: sender.first_name,
+          text,
+          date: new Date(date * 1_000).toISOString(),
+          date_timestamp: date,
+          thread_id: 7,
+          reply_to_message_id: replyTo,
+        },
+        0,
+        false,
+      );
+    }
+    await f.send(
+      {
+        ...groupMessage(33, 7),
+        text: "Ты шиз?",
+        reply_to_message: {
+          message_id: 32,
+          chat: group,
+          from: bot,
+          date,
+          is_topic_message: true,
+          message_thread_id: 7,
+          rich_message: { blocks: [{ type: "paragraph", text: secondAnswer }] },
+          reply_to_message: undefined,
+        },
+      },
+      checkpoint,
+      "I misread your question.",
+      false,
+    );
+    const input = JSON.stringify(f.requests.at(-1)?.input);
+    const chain = [firstAnswer, "Что это за ответ", secondAnswer, "Ты шиз?"];
+    let position = -1;
+    for (const text of chain) {
+      const next = input.indexOf(text);
+      ok(next > position, `Missing or out-of-order reply context: ${text}`);
+      position = next;
+    }
+    for (const id of [30, 31, 32]) {
+      ok(input.includes(`<in_reply_to_message id=\\"${id}\\"`));
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("the first confirmed chunk is linked while the next Telegram send is still pending", async () => {
+  const f = await fixture();
+  const secondSend = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const send = f.api.sendRichMessage.bind(f.api);
+  f.api.sendRichMessage = async (...args) => {
+    const result = await send(...args);
+    if (f.deliveries.length === 2) {
+      secondSend.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const request = f.send(
+    groupMessage(20, 7),
+    null,
+    "The first paragraph contains a complete sentence.\n".repeat(650),
+    false,
+  );
+  try {
+    await Promise.race([
+      secondSend.promise,
+      request.then(() => {
+        throw new Error("Expected a second Telegram send");
+      }),
+    ]);
+    const firstId = f.sentId - 1;
+    const first = await getThread(f.database, {
+      chat_id: group.id,
+      message_id: firstId,
+    });
+    strictEqual(first?.response_id, "resp_thread_1");
+    const second = await getThread(f.database, {
+      chat_id: group.id,
+      message_id: f.sentId,
+    });
+    strictEqual(second, undefined);
+    release.resolve();
+    const responseId = await request;
+    await f.send(
+      {
+        ...groupMessage(1010, 7),
+        text: "What did you mean?",
+        reply_to_message: {
+          ...parent(firstId),
+          guest_bot_caller_user: undefined,
+          is_topic_message: true,
+          message_thread_id: 7,
+          text: "First chunk",
+        },
+      },
+      responseId,
+      "The follow-up.",
+      false,
+    );
+  } finally {
+    release.resolve();
+    await request.catch(() => {});
     await f.close();
   }
 });

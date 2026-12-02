@@ -747,7 +747,7 @@ test("group replies retain their parent and history scope with Smart replies ena
       strictEqual(deliveries.length, index + 1);
       const requestText = JSON.stringify(requests[index * 2].input);
       if (test.anchor !== undefined)
-        ok(requestText.includes(`Parent ${test.replyId}`) || test.previous);
+        ok(requestText.includes(`Parent ${test.replyId}`));
       else ok(!requestText.includes(`Parent ${test.replyId}`));
       deepStrictEqual(scrolls[index].filter.must, [
         { key: "chat_id", match: { value: chat.id } },
@@ -756,9 +756,7 @@ test("group replies retain their parent and history scope with Smart replies ena
           : []),
         // Forum General messages have no topic id; only General is read.
         ...("general" in test ? [{ is_empty: { key: "thread_id" } }] : []),
-        ...(test.anchor !== undefined
-          ? [{ key: "message_id", range: { lte: test.anchor } }]
-          : []),
+        { key: "message_id", range: { lte: test.id } },
       ]);
       ok(
         JSON.stringify(requests[index * 2 + 1].input).includes(

@@ -1,3 +1,10 @@
+import { createDebug } from "@grammyjs/debug";
+import type { Database } from "./database.ts";
+import {
+  getJournaledMessages,
+  type RememberedMessagePage,
+  readRememberedMessagePage,
+} from "./message-journal.ts";
 import {
   ensureMessagePayloadIndexes,
   getCollectionPath,
@@ -10,12 +17,14 @@ import {
 } from "./messages.ts";
 
 type LastMessagesContext = {
+  database?: Database;
   chatId: number;
   messageId?: number;
   threadId?: MessageThreadScope;
 };
 
 type MessageWindowContext = {
+  database?: Database;
   chatId: number;
   anchorMessageId: number;
   before: number;
@@ -34,6 +43,8 @@ type QdrantScrollResult = {
 };
 
 export const MAX_LAST_MESSAGES_COUNT = 300;
+const HISTORY_READ_TIMEOUT_MS = 5_000;
+const logError = createDebug("app:messages:error");
 
 function clampCount(count: number): number {
   if (!Number.isFinite(count)) {
@@ -93,17 +104,12 @@ function getMessagesFromScrollResult(
   );
 }
 
-export async function readLastMessages(
-  count: number,
-  context: LastMessagesContext,
+async function readIndexedMessagePage(
+  limit: number,
+  filter: Record<string, unknown>,
+  orderBy?: Record<string, unknown>,
 ): Promise<MessageMetadata[]> {
-  const limit = clampCount(count);
-  const { messageId } = context;
-
-  if (!(await ensureMessagePayloadIndexes())) {
-    return [];
-  }
-
+  if (!(await ensureMessagePayloadIndexes())) return [];
   const response = await qdrantRequest<QdrantScrollResult>(
     getCollectionPath("/points/scroll"),
     {
@@ -112,20 +118,76 @@ export async function readLastMessages(
         limit,
         with_payload: true,
         with_vector: false,
-        filter: getLastMessagesFilter(context),
-        order_by: {
-          key: "message_id",
-          direction: "desc",
-          ...(messageId !== undefined ? { start_from: messageId } : {}),
-        },
+        filter,
+        ...(orderBy && { order_by: orderBy }),
       }),
+      signal: AbortSignal.timeout(HISTORY_READ_TIMEOUT_MS),
     },
   );
+  return getMessagesFromScrollResult(response);
+}
 
-  return getMessagesFromScrollResult(response).slice(-limit);
+async function readMessagePage(
+  database: Database | undefined,
+  page: RememberedMessagePage,
+  filter: Record<string, unknown>,
+  orderBy?: Record<string, unknown>,
+): Promise<MessageMetadata[]> {
+  const indexed = readIndexedMessagePage(page.limit, filter, orderBy);
+  if (!database) return indexed;
+
+  const [remote, local] = await Promise.allSettled([
+    indexed,
+    readRememberedMessagePage(database, page),
+  ]);
+  if (local.status === "rejected") throw local.reason;
+  if (remote.status === "rejected") {
+    if (local.value.length === 0) throw remote.reason;
+    logError("Qdrant history unavailable; using remembered SQLite messages", {
+      chatId: page.chatId,
+      error: remote.reason,
+    });
+    return local.value.sort(
+      (left, right) => left.message_id - right.message_id,
+    );
+  }
+
+  // SQLite wins for messages recorded there, including deleted messages and
+  // edits that have not yet reached Qdrant.
+  const recorded = await getJournaledMessages(
+    database,
+    page.chatId,
+    remote.value.map(({ message_id }) => message_id),
+  );
+  const messages = [
+    ...remote.value.filter(({ message_id }) => !recorded.has(message_id)),
+    ...local.value,
+  ].sort((left, right) => left.message_id - right.message_id);
+  return page.afterId === undefined
+    ? messages.slice(-page.limit)
+    : messages.slice(0, page.limit);
+}
+
+export async function readLastMessages(
+  count: number,
+  context: LastMessagesContext,
+): Promise<MessageMetadata[]> {
+  const limit = clampCount(count);
+  const { database, chatId, threadId, messageId } = context;
+  return readMessagePage(
+    database,
+    { chatId, threadId, maxId: messageId, limit },
+    getLastMessagesFilter(context),
+    {
+      key: "message_id",
+      direction: "desc",
+      ...(messageId !== undefined ? { start_from: messageId } : {}),
+    },
+  );
 }
 
 export async function readMessageWindow({
+  database,
   chatId,
   anchorMessageId,
   before,
@@ -134,135 +196,73 @@ export async function readMessageWindow({
 }: MessageWindowContext): Promise<MessageMetadata[]> {
   const beforeCount = Math.max(0, Math.floor(before));
   const afterCount = Math.max(0, Math.floor(after));
-
-  if (!(await ensureMessagePayloadIndexes())) {
-    return [];
-  }
-
-  const scopeMust = getMessageScopeMust({ chatId, threadId });
-  const requests: Array<Promise<QdrantResponse<QdrantScrollResult>>> = [];
-
-  requests.push(
-    qdrantRequest<QdrantScrollResult>(getCollectionPath("/points/scroll"), {
-      method: "POST",
-      body: JSON.stringify({
-        limit: beforeCount + 1,
-        with_payload: true,
-        with_vector: false,
-        filter: {
-          must: [
-            ...scopeMust,
-            {
-              key: "message_id",
-              range: { lte: anchorMessageId },
-            },
-          ],
-        },
-        order_by: {
-          key: "message_id",
-          direction: "desc",
-          start_from: anchorMessageId,
-        },
-      }),
-    }),
+  const scope = getMessageScopeMust({ chatId, threadId });
+  const previous = readMessagePage(
+    database,
+    { chatId, threadId, maxId: anchorMessageId, limit: beforeCount + 1 },
+    {
+      must: [...scope, { key: "message_id", range: { lte: anchorMessageId } }],
+    },
+    { key: "message_id", direction: "desc", start_from: anchorMessageId },
   );
 
-  if (afterCount > 0) {
-    requests.push(
-      qdrantRequest<QdrantScrollResult>(getCollectionPath("/points/scroll"), {
-        method: "POST",
-        body: JSON.stringify({
-          limit: afterCount,
-          with_payload: true,
-          with_vector: false,
-          filter: {
-            must: [
-              ...scopeMust,
-              {
-                key: "message_id",
-                range: { gt: anchorMessageId },
-              },
-            ],
-          },
-          order_by: {
-            key: "message_id",
-            direction: "asc",
-            start_from: anchorMessageId,
-          },
-        }),
-      }),
-    );
-  }
-
-  const messages = new Map<number, MessageMetadata>();
-  for (const response of await Promise.all(requests)) {
-    for (const message of getMessagesFromScrollResult(response)) {
-      messages.set(message.message_id, message);
-    }
-  }
-
-  return [...messages.values()].sort(
-    (left, right) => left.message_id - right.message_id,
+  if (afterCount === 0) return previous;
+  const following = readMessagePage(
+    database,
+    { chatId, threadId, afterId: anchorMessageId, limit: afterCount },
+    {
+      must: [...scope, { key: "message_id", range: { gt: anchorMessageId } }],
+    },
+    { key: "message_id", direction: "asc", start_from: anchorMessageId },
   );
+  const [beforePage, afterPage] = await Promise.allSettled([
+    previous,
+    following,
+  ]);
+  if (beforePage.status === "rejected") throw beforePage.reason;
+  if (afterPage.status === "rejected") {
+    if (!database || beforePage.value.length === 0) throw afterPage.reason;
+    return beforePage.value;
+  }
+  return [...beforePage.value, ...afterPage.value];
 }
+
+type ChatHistoryScope = Pick<
+  LastMessagesContext,
+  "database" | "chatId" | "threadId"
+>;
 
 export async function readMessagesByIds(
   messageIds: readonly number[],
-  context: Pick<LastMessagesContext, "chatId" | "threadId">,
+  context: ChatHistoryScope,
 ): Promise<MessageMetadata[]> {
   const ids = [...new Set(messageIds)].filter(Number.isFinite);
+  if (ids.length === 0) return [];
 
-  if (ids.length === 0 || !(await ensureMessagePayloadIndexes())) {
-    return [];
-  }
-
-  const response = await qdrantRequest<QdrantScrollResult>(
-    getCollectionPath("/points/scroll"),
+  return readMessagePage(
+    context.database,
+    { ...context, ids, limit: ids.length },
     {
-      method: "POST",
-      body: JSON.stringify({
-        limit: ids.length,
-        with_payload: true,
-        with_vector: false,
-        filter: {
-          must: [
-            ...getMessageScopeMust(context),
-            { key: "message_id", match: { any: ids } },
-          ],
-        },
-      }),
+      must: [
+        ...getMessageScopeMust(context),
+        { key: "message_id", match: { any: ids } },
+      ],
     },
   );
-
-  return getMessagesFromScrollResult(response);
 }
 
 export async function readMediaGroupMessages(
   mediaGroupId: string,
-  context: Pick<LastMessagesContext, "chatId" | "threadId">,
+  context: ChatHistoryScope,
 ): Promise<MessageMetadata[]> {
-  if (!(await ensureMessagePayloadIndexes())) {
-    return [];
-  }
-
-  const response = await qdrantRequest<QdrantScrollResult>(
-    getCollectionPath("/points/scroll"),
+  return readMessagePage(
+    context.database,
+    { ...context, mediaGroupId, limit: 10 },
     {
-      method: "POST",
-      body: JSON.stringify({
-        // Telegram media groups contain at most ten messages.
-        limit: 10,
-        with_payload: true,
-        with_vector: false,
-        filter: {
-          must: [
-            ...getMessageScopeMust(context),
-            { key: "media_group_id", match: { value: mediaGroupId } },
-          ],
-        },
-      }),
+      must: [
+        ...getMessageScopeMust(context),
+        { key: "media_group_id", match: { value: mediaGroupId } },
+      ],
     },
   );
-
-  return getMessagesFromScrollResult(response);
 }

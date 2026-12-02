@@ -35,6 +35,10 @@ import {
 } from "./llm-models.ts";
 import { type MemosTable, migrateMemos } from "./memos.ts";
 import {
+  type MessageJournalTable,
+  migrateMessageJournal,
+} from "./message-journal.ts";
+import {
   type ChatProactiveResponsesTable,
   migrateProactiveResponses,
 } from "./proactive.ts";
@@ -88,6 +92,7 @@ export type DatabaseSchema = {
   emoji_packs: EmojiPacksTable;
   global_emoji_packs: GlobalEmojiPacksTable;
   memos: MemosTable;
+  message_journal: MessageJournalTable;
   images: ImagesTable;
 };
 
@@ -124,6 +129,7 @@ export function initDatabase(databasePath = APP_ENV.SQLITE_PATH) {
     await migrateEmojiPacks(database);
     await migrateMemos(database);
     await migrateImages(database);
+    await migrateMessageJournal(database);
     await loadLlmSettings(database);
 
     return database;

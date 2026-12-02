@@ -20,8 +20,11 @@ import {
   emojiPacksComposer,
 } from "./features/emoji-packs.ts";
 import {
+  createMessageIndexTransformer,
   messagesComposer,
+  rememberIncomingMessages,
   setIndexedTextMessageHandler,
+  startMessageIndexDispatcher,
 } from "./features/messages.ts";
 import { createPrivateTopicMiddleware } from "./features/private-topics.ts";
 import { startScheduleDispatcher } from "./features/schedules.ts";
@@ -126,6 +129,7 @@ export function initBot(token: string, database: Database) {
   bot.api.config.use(createTelegramRateLimitRetryTransformer());
   bot.api.config.use(createEmojiPackTransformer(database, bot.api));
   bot.api.config.use(telemetryTransformer);
+  bot.api.config.use(createMessageIndexTransformer(database));
   setIndexedTextMessageHandler(safelyMaybeSendAutomaticResponse);
 
   const i18n = new I18n<Context>({
@@ -136,11 +140,10 @@ export function initBot(token: string, database: Database) {
   const limitUserUpdates = limit({
     timeFrame: USER_RATE_LIMIT_TIME_FRAME_MS,
     limit: USER_RATE_LIMIT_MAX_UPDATES,
-  });
-  bot.use(async (ctx, next) => {
-    // Smart forwards have their own batching, including bursts over ten updates.
-    if (await isSmartForwardUpdate(ctx, database)) return await next();
-    return await limitUserUpdates(ctx, next);
+    alwaysReply: true,
+    onLimitExceeded: async (ctx: Context) => {
+      await rememberIncomingMessages(ctx);
+    },
   });
   bot.use(createPrivateTopicMiddleware());
   bot.use(telemetryMiddleware);
@@ -148,12 +151,16 @@ export function initBot(token: string, database: Database) {
     ctx.database = database;
     return next();
   });
+  bot.use(async (ctx, next) => {
+    // Smart forwards have their own batching, including bursts over ten updates.
+    if (await isSmartForwardUpdate(ctx, database)) return await next();
+    return await limitUserUpdates(ctx, next);
+  });
 
   bot.use(i18n);
 
-  // Consume hidden commands before indexing or automatic response handling.
-  bot.use(banishComposer);
   bot.use(messagesComposer);
+  bot.use(banishComposer);
   bot.use(emojiPacksComposer);
   bot.use(calendarComposer);
   bot.use(stateComposer);
@@ -192,7 +199,8 @@ export function initBot(token: string, database: Database) {
 
     await startScheduleDispatcher(database, bot.api);
     startCalendarWatchDispatcher(database, bot.api);
-    await bot.api.deleteWebhook({ drop_pending_updates: true });
+    startMessageIndexDispatcher(database);
+    await bot.api.deleteWebhook();
 
     run(bot, {
       runner: { fetch: { allowed_updates: [] } },

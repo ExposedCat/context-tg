@@ -1,4 +1,6 @@
+import type { Database } from "./database.ts";
 import { readMessagesByIds, readMessageWindow } from "./last-messages.ts";
+import { getJournaledMessages } from "./message-journal.ts";
 import {
   type MessageMetadata,
   type MessageSearchMatch,
@@ -48,6 +50,7 @@ function copyMessageMetadata(message: MessageMetadata): MessageMetadata {
     ...(message.reply_to_message_id !== undefined
       ? { reply_to_message_id: message.reply_to_message_id }
       : {}),
+    ...(message.media !== undefined ? { media: message.media } : {}),
   };
 }
 
@@ -185,6 +188,7 @@ export function assembleMessageSearchWindows(
 
 export async function searchMessageWindows(
   options: MessageSearchOptions,
+  database?: Database,
 ): Promise<MessageSearchWindow[]> {
   const chatId = options.chatId;
   if (chatId === undefined) {
@@ -195,13 +199,32 @@ export async function searchMessageWindows(
     1,
     Math.min(MAX_ANCHOR_LIMIT, options.limit ?? DEFAULT_ANCHOR_LIMIT),
   );
-  const anchors = await search({ ...options, limit: anchorLimit });
+  let anchors = await search({ ...options, limit: anchorLimit });
+  if (database) {
+    const recorded = await getJournaledMessages(
+      database,
+      chatId,
+      anchors.map(({ message_id }) => message_id),
+    );
+    anchors = anchors.filter((anchor) => {
+      const payload = recorded.get(anchor.message_id);
+      if (payload === undefined) return true;
+      if (payload === null) return false;
+      const current = JSON.parse(payload) as MessageMetadata;
+      return (
+        current.text === anchor.text &&
+        current.sender_id === anchor.sender_id &&
+        current.thread_id === anchor.thread_id
+      );
+    });
+  }
   const messageWindows = await Promise.all(
     anchors.map(
       async (anchor) =>
         [
           anchor.message_id,
           await readMessageWindow({
+            database,
             chatId,
             anchorMessageId: anchor.message_id,
             before: CONTEXT_MESSAGES_BEFORE,
@@ -217,6 +240,7 @@ export async function searchMessageWindows(
       : [anchor.reply_to_message_id],
   );
   const replyParents = await readMessagesByIds(replyParentIds, {
+    database,
     chatId,
     threadId: options.threadId,
   });
