@@ -666,94 +666,72 @@ to change the limits.
 
 ## Remembered-message search
 
-With `OPENSEARCH_URL` configured, the bot reads message history, reply parents,
-and search results from one OpenSearch index. A confirmed Telegram message is
-published with its chat and message IDs before embedding. Text, attachment
-metadata, and reply links are visible while the embedding is pending. The
-SQLite journal provides durable delivery and embedding retries. Users and the
-bot share the same archive. The app restricts reads and search to the active
-chat and the requested topic scope.
+Incoming chat messages and Telegram-confirmed bot sends are archived in
+OpenSearch (`OPENSEARCH_URL`, index `OPENSEARCH_MESSAGES_INDEX`) by chat and
+message ID. The record includes the sender, topic, reply parent, album ID, text
+or caption, message type, forward origin, edit time, and available attachment
+metadata. Photos and image documents can be reopened with `read_image`; other
+attachments have searchable labels and filenames where available. Edits replace
+the saved message, and deletions confirmed through the bot's API remove it from
+history. Recipient-only ephemeral messages stay out of shared chat history.
+Guest replies enter shared history when Telegram confirms a supergroup message
+ID. Private and basic-group guest continuations use their account-scoped
+checkpoints.
 
-### Moving the archive to OpenSearch
+A confirmed message is published before embedding, so its text, attachment
+metadata, and reply links are readable while the embedding is pending. The
+SQLite journal provides durable delivery and embedding retries across restarts.
+Users and the bot share the same archive. The app restricts reads and search to
+the active chat and the requested topic scope. Previous bot messages can be
+recovered when Telegram includes them as a reply parent. Telegram must deliver
+a message or expose it in a reply for the bot to record it.
 
-1. Start OpenSearch. Compose runs it as the `opensearch` service on an
-   internal network with no published port, and sets `OPENSEARCH_URL` to
-   `http://opensearch:9200` for the bot. Use an authenticated private
-   endpoint if OpenSearch runs elsewhere.
-2. Stop the bot and any other archive writers. Keep the existing SQLite file
-   and Qdrant collection backed up. The importer reads the existing SQLite and
-   Qdrant connection settings and writes to `OPENSEARCH_MESSAGES_INDEX`.
-3. Run `bun run migrate:message-archive --sources-stopped`. For Compose, run
-   it inside the bot container with
-   `docker compose run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
-   Only use `--empty-qdrant` for a new installation with no Qdrant source.
-4. Start the bot with `OPENSEARCH_URL` set. Startup requires the import
-   verification marker in OpenSearch. The legacy Qdrant service can be
-   stopped after verification. Keep its snapshot and the SQLite database.
-
-The importer reads the existing sources without changing them. It keeps an
-exact copy of each Qdrant point and SQLite journal row, including its original
-metadata, vectors, and deletion markers. It checks each write by reading the
-document back and compares source and target totals before marking the index
-verified. SQLite edits and deletions take precedence in the searchable view.
-Imported messages without a compatible 768-dimension vector are re-embedded
-by the bot in batches of up to 400 until none remain.
-Use a fresh index name if the source changed after a failed import. Messages
-that were never captured, or Telegram metadata never saved by an older
-version, require a separate historical source to recover.
-
-The cutover moves message reads and search. SQLite still holds app settings,
-credits, reminders, checkpoints, and existing image reference mappings.
-
-### Before OpenSearch cutover
-
-Incoming chat messages and Telegram-confirmed bot sends are saved in SQLite and
-indexed in Qdrant by chat and message ID. The record includes the sender, topic,
-reply parent, album ID, text or caption, and available attachment metadata.
-Photos and image documents can be reopened with `read_image`; other attachments
-have searchable labels and filenames where available. Edits replace the saved
-message, and deletions confirmed through the bot's API remove it from history.
-Recipient-only ephemeral messages stay out of shared chat history. Guest replies
-enter shared history when Telegram confirms a supergroup message ID. Private and
-basic-group guest continuations use their account-scoped checkpoints.
-
-Recent-history and context reads merge these saved messages with older Qdrant
-records. A failed index write stays queued across restarts. When the embedder
-is unavailable and the Qdrant collection exists, the bot writes a text-only
-point and retries the embedding later. Previous bot messages can be recovered
-when Telegram includes them as a reply parent. Telegram must deliver a message
-or expose it in a reply for the bot to record it.
-
-Chat search combines the existing dense embeddings with Qdrant full-text
-matching. Ranked lists are fused, then each of the six best message anchors is
-expanded with three messages before and after it. Overlapping windows are
-merged, and a matched message's reply parent is included when it is available.
-
-Qdrant reads retry transient transport failures (connection resets, refused
-connections, timeouts, broken pipes, and temporary DNS failures) up to three
-times after the initial attempt, waiting 100, 200, and 400 ms. This includes
-semantic search, lexical search, context reads, and collection metadata reads.
-Writes, HTTP errors, invalid JSON, and cancellation are not retried. Recovered
-reads return normally; an exhausted retry still reaches the agent as a tool
-error and appears in the reply's warning footer.
-
-The bot creates the required full-text `text` payload index automatically.
-Qdrant is pinned in `compose.yml` because phrase matching requires Qdrant 1.15
-or newer. Before deploying over an older persistent Qdrant volume, take a
-snapshot and follow Qdrant's sequential minor-version upgrade guidance.
+Chat search combines nearest-neighbour search over the message embeddings with
+full-text and literal phrase matching. Ranked lists are fused, then each of the
+six best message anchors is expanded with three messages before and after it.
+Overlapping windows are merged, and a matched message's reply parent is
+included when it is available. Messages archived before reply parents were
+recorded still receive chronological context but no distant reply parent.
 
 Embeddings use Cloudflare Workers AI (`@cf/google/embeddinggemma-2`, 768
 dimensions) configured via `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
 Photos, image documents, rich-message images, and static stickers are
 downloaded from Telegram and embedded multimodally alongside any message text
-into the same vector space as search queries. Switching from an earlier
-embedding model requires pointing `QDRANT_COLLECTION` at a new collection or
-recreating and reindexing the existing collection.
+into the same vector space as search queries. Changing the embedding model
+requires re-embedding the archive.
 
-Existing messages gain lexical search when the payload index is created. The
-new `reply_to_message_id` payload is recorded only when a message is newly
-indexed or edited, so older messages still receive chronological context but
-cannot include a distant reply parent until they are reindexed.
+Compose runs OpenSearch as the `opensearch` service on an internal network with
+no published port. Startup requires the import verification marker described
+below; the bot waits for OpenSearch to come up but refuses to start without
+the marker.
+
+### Importing a legacy archive
+
+Before December 2026 the archive lived in Qdrant, with the SQLite journal for
+recent messages. Without `OPENSEARCH_URL`, the code still runs in that mode,
+but Compose no longer runs Qdrant. To import such an archive:
+
+1. Stop the bot and any other archive writers, and back up the SQLite file and
+   the Qdrant collection. Point `QDRANT_URL` and `QDRANT_COLLECTION` at the
+   source collection, for example a restored snapshot.
+2. Run `bun run migrate:message-archive --sources-stopped`, or inside Compose
+   `docker compose run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
+   Only use `--empty-qdrant` for a new installation with no Qdrant source.
+3. Start the bot.
+
+The importer reads the sources without changing them. It keeps an exact copy
+of each Qdrant point and SQLite journal row, including its original metadata,
+vectors, and deletion markers, checks each write by reading it back, and
+compares source and target totals before writing the verification marker.
+SQLite edits and deletions take precedence in the searchable view. Points
+stored with message ID 0 (guest commands) keep only their raw copy. Imported
+messages without a compatible 768-dimension vector are re-embedded by the bot
+in batches of up to 400 until none remain. Use a fresh index name if the
+source changed after a failed import. Messages that were never captured
+require a separate historical source to recover.
+
+SQLite still holds app settings, credits, reminders, checkpoints, the delivery
+journal, and existing image reference mappings.
 
 Agents can follow up on any known result with `get_message_context`. Given a
 message ID and a radius from 1 to 10, it returns that many remembered messages

@@ -144,7 +144,12 @@ const keyword = { type: "keyword" };
 export function messageArchiveMapping() {
   return {
     // Raw source copies keep large legacy vectors, so favor compact storage.
-    settings: { "index.knn": true, "index.codec": "best_compression" },
+    settings: {
+      "index.knn": true,
+      "index.codec": "best_compression",
+      // A single node cannot host replicas.
+      "index.number_of_replicas": 0,
+    },
     mappings: {
       dynamic: false,
       properties: {

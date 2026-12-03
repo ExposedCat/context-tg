@@ -8,7 +8,6 @@ services:
     environment:
       DEBUG: app:*:warn,app:*:error
       OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-ingester:4318
-      QDRANT_URL: http://qdrant:6333
       OPENSEARCH_URL: http://opensearch:9200
       SEARXNG_URL: http://searxng:8080
       FINANCE_MCP_URL: ${FINANCE_MCP_URL:-http://eyri_app:8000/mcp}
@@ -26,16 +25,6 @@ services:
       - dev-infra
       - finance-mcp
     restart: unless-stopped
-
-  qdrant:
-    image: qdrant/qdrant:v1.18.3
-    environment:
-      QDRANT__LOG_LEVEL: WARN
-    ports:
-      - "6333:6333"
-      - "6334:6334"
-    volumes:
-      - qdrant_data:/qdrant/storage
 
   opensearch:
     image: docker.io/opensearchproject/opensearch:3.6.0
@@ -66,7 +55,6 @@ services:
     restart: unless-stopped
 
 volumes:
-  qdrant_data:
   opensearch_data:
 
 networks:
