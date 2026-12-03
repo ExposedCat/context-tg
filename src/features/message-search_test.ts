@@ -122,9 +122,9 @@ test("semantic search queries Cloudflare EmbeddingGemma 2 with search prefixes a
         return Response.json(
           {
             success: false,
-            errors: [{ code: 429, message: "Quota exceeded" }],
+            errors: [{ code: 7000, message: "Service unavailable" }],
           },
-          { status: 429 },
+          { status: 503 },
         );
       }
       ok(url.startsWith(TEST_ENV.QDRANT_URL));
@@ -137,6 +137,75 @@ test("semantic search queries Cloudflare EmbeddingGemma 2 with search prefixes a
 
     deepStrictEqual(await search({ queries: ["sunset photo"] }), []);
     strictEqual(lexicalCalls, 1);
+
+    // Capacity errors are retried after a pause.
+    let capacityAttempts = 0;
+    const retriedVectors: number[][] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url === CF_EMBEDDING_URL) {
+        capacityAttempts++;
+        return capacityAttempts === 1
+          ? Response.json(
+              {
+                success: false,
+                errors: [
+                  {
+                    code: 3040,
+                    message: "Capacity temporarily exceeded, please try again.",
+                  },
+                ],
+              },
+              { status: 429 },
+            )
+          : createCloudflareEmbeddingResponse([[0.25, 0.75]]);
+      }
+      if (url.endsWith("/points/search")) {
+        retriedVectors.push(JSON.parse(String(init?.body)).vector);
+        return Response.json({ result: [] });
+      }
+      if (url.endsWith("/points/scroll")) {
+        return Response.json({ result: { points: [] } });
+      }
+      return Response.json({ result: { payload_schema: {} } });
+    }) as typeof fetch;
+
+    await search({ queries: ["sunset photo"] });
+    strictEqual(capacityAttempts, 2);
+    deepStrictEqual(retriedVectors, [[0.25, 0.75]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("concurrent Cloudflare embedding requests share at most three slots", async () => {
+  const { search } = await import("./messages.ts");
+  const originalFetch = globalThis.fetch;
+  let inFlight = 0;
+  let peak = 0;
+  try {
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url === CF_EMBEDDING_URL) {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await Bun.sleep(20);
+        inFlight--;
+        return createCloudflareEmbeddingResponse([[1, 0]]);
+      }
+      if (url.endsWith("/points/search")) return Response.json({ result: [] });
+      if (url.endsWith("/points/scroll"))
+        return Response.json({ result: { points: [] } });
+      return Response.json({ result: { payload_schema: {} } });
+    }) as typeof fetch;
+
+    await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        search({ queries: [`query ${index}`] }),
+      ),
+    );
+    strictEqual(peak, 3);
+    strictEqual(inFlight, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

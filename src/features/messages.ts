@@ -656,7 +656,76 @@ function extractCloudflareVectors(envelope: CloudflareEmbeddingEnvelope): {
   return { vectors, inputTokens };
 }
 
+// Cloudflare answers bursts with 429 "Capacity temporarily exceeded" (3040),
+// so requests share a few slots and capacity errors are retried.
+const CLOUDFLARE_MAX_CONCURRENT_REQUESTS = 3;
+const CLOUDFLARE_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
+let activeCloudflareRequests = 0;
+const cloudflareQueue: (() => void)[] = [];
+
+async function withCloudflareSlot<T>(
+  run: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  throwIfAborted(signal);
+  if (activeCloudflareRequests < CLOUDFLARE_MAX_CONCURRENT_REQUESTS) {
+    activeCloudflareRequests++;
+  } else {
+    // A finished request hands its slot directly to the next waiter.
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        const index = cloudflareQueue.indexOf(wake);
+        if (index !== -1) cloudflareQueue.splice(index, 1);
+        reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      cloudflareQueue.push(wake);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+  try {
+    return await run();
+  } finally {
+    const next = cloudflareQueue.shift();
+    if (next) next();
+    else activeCloudflareRequests--;
+  }
+}
+
+function isCloudflareCapacityError(error: unknown): boolean {
+  return (
+    isRecord(error) &&
+    (error.status === 429 || error.code === 3040 || error.code === "3040")
+  );
+}
+
 async function requestCloudflareEmbeddings(
+  request: CloudflareEmbeddingRequest,
+  signal?: AbortSignal,
+): Promise<number[][]> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await withCloudflareSlot(
+        () => requestCloudflareEmbeddingsOnce(request, signal),
+        signal,
+      );
+    } catch (error) {
+      const wait = CLOUDFLARE_RETRY_DELAYS_MS[attempt];
+      if (
+        wait === undefined ||
+        signal?.aborted ||
+        !isCloudflareCapacityError(error)
+      )
+        throw error;
+      await delay(wait, signal);
+    }
+  }
+}
+
+async function requestCloudflareEmbeddingsOnce(
   request: CloudflareEmbeddingRequest,
   signal?: AbortSignal,
 ): Promise<number[][]> {
@@ -962,8 +1031,10 @@ async function embedMessagesForHistory(
   )
     chunks.push(texts.slice(start, start + TEXT_EMBEDDING_REQUEST_SIZE));
 
-  await Promise.all([
-    ...chunks.map(async (chunk) => {
+  // Text batches run one at a time so the backfill leaves request slots for
+  // live messages and searches.
+  const embedTextChunks = async () => {
+    for (const chunk of chunks) {
       try {
         const result = await requestCloudflareEmbeddings(
           { input: chunk.map(({ text }) => text) },
@@ -978,8 +1049,12 @@ async function embedMessagesForHistory(
           count: chunk.length,
           error,
         });
+        return;
       }
-    }),
+    }
+  };
+  await Promise.all([
+    embedTextChunks(),
     ...multimodal.map(async (index) => {
       const payload = payloads[index];
       if (payload) vectors[index] = await embedMessageForHistory(payload, api);
