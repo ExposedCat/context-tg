@@ -2,6 +2,7 @@ import { createDebug } from "@grammyjs/debug";
 import { initBot } from "./bot.ts";
 import { type Database, initDatabase } from "./features/database.ts";
 import { APP_ENV } from "./features/env.ts";
+import { ensureOpenSearchBackups } from "./features/opensearch-backups.ts";
 import { requireVerifiedMessageArchive } from "./features/opensearch-messages.ts";
 import {
   createOpenSearchPersistence,
@@ -21,6 +22,7 @@ try {
   await requireVerifiedMessageArchive();
   await requireVerifiedStore();
   database = await initDatabase(createOpenSearchPersistence())();
+  await ensureOpenSearchBackups();
   logDebug("Database connected successfully");
 } catch (error) {
   logError("Failed to connect to database", { error });

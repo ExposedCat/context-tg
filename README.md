@@ -13,11 +13,44 @@ bun run typecheck
 bun run check      # biome
 ```
 
-SQLite uses `bun:sqlite`; integers read back exactly up to 2^53, so Telegram
-chat and user ids are safe. One-time schedules use in-process `Bun.cron` in UTC;
-recurring reminders use persisted RRULE schedules and next-occurrence timers. The
-container image bakes in source and dependencies, with persistent `./data` and
-an optional read-only `./secrets` directory for credentials.
+All state lives in OpenSearch (see [State store](#state-store)); integers read
+back exactly up to 2^53, so Telegram chat and user ids are safe. One-time
+schedules use in-process `Bun.cron` in UTC; recurring reminders use persisted
+RRULE schedules and next-occurrence timers. The container image bakes in source
+and dependencies, with an optional read-only `./secrets` directory for
+credentials.
+
+## State store
+
+Settings, credits, tasks, threads, schedules, calendars, memos, image
+references, transcripts and conversation snapshots are kept in OpenSearch, one
+index per table under `OPENSEARCH_STORE_PREFIX` (default `context-store`). The
+code still uses Kysely: a custom driver executes its queries in the bot process.
+The bot is the only writer, so small tables are loaded into memory at startup
+and every write reaches OpenSearch before the query returns. Conversation
+snapshots and memories are read from OpenSearch by key instead of being cached.
+Writes are serialized; a transaction holds the write lock until it commits, and
+a failed OpenSearch write undoes its changes. Tests run the same engine with
+in-memory persistence.
+
+Startup requires `OPENSEARCH_URL` and the verification markers of both the
+message archive and the state store, so the bot never starts on empty state.
+Compose runs OpenSearch with a snapshot repository; the bot registers a nightly
+snapshot policy (04:00 Europe/Prague, last 14 kept) covering every `context-*`
+index.
+
+### Importing SQLite state
+
+Bots from before December 2026 kept this state in SQLite. To import it:
+
+1. While the bot still runs, copy the large conversation tables:
+   `bun run migrate:store --precopy` (reads `SQLITE_PATH`).
+2. Stop the bot, then run `bun run migrate:store --sources-stopped`. It copies
+   every table, reads each copy back, compares totals, keeps tables the bot no
+   longer uses under `<prefix>-legacy-*`, and writes the verification marker.
+   It refuses to run once the store is verified, because that would overwrite
+   newer state.
+3. Start the bot. Keep the SQLite file as a backup.
 
 `pm3 restart context -y -g` pulls and builds the app. The image caches Chromium
 and its system dependencies separately from the app's Bun dependencies. When
@@ -58,7 +91,7 @@ Optional `COUNT` or UTC `UNTIL` bounds a series.
 Each reminder has a **five-minute minimum**. Creation validates the complete time
 pattern, including hour/day wraparound, rather than relying on a finite preview.
 Seconds must be zero, `SECONDLY` is unsupported, and time combinations whose spacing
-cannot be proved safe are rejected. An atomic SQLite reservation and persisted
+cannot be proved safe are rejected. An atomic reservation in the state store and a persisted
 cooldown also enforce the limit during delivery, including failures and retries.
 A scheduled occurrence may wait briefly for the previous delivery's cooldown.
 There are at most ten active/paused recurring reminders per chat; different messages
@@ -152,7 +185,7 @@ The ephemeral `/banish` command permanently suppresses proactive, automatic trol
 and unsolicited Smart replies in the current forum topic (including General),
 or the entire chat outside forums. Chat admins and the bot admin can use it in
 groups; users can use it in their private chat. Other forum topics and direct
-requests to the bot are unaffected. The setting persists in SQLite independently
+requests to the bot are unaffected. The setting persists in the state store independently
 of the chat-wide response toggles. Its confirmation is ephemeral and visible only
 to the sender. Incoming ephemeral commands are supported; manually typed public
 commands are deleted where Telegram permissions allow, so they may appear briefly.
@@ -170,7 +203,7 @@ model or use **Configure all** to assign one value to every supported model.
 Existing per-chat effort settings are ignored.
 
 **Finance MCP** is a personal toggle, off by default. It is saved by Telegram
-user ID in SQLite and applies across chats. When enabled, requests from that
+user ID in the state store and applies across chats. When enabled, requests from that
 user discover Eyri's MCP reports and expose them to the model as `finance_*`
 tools. The bot supplies the requesting user's Telegram ID itself; the model
 cannot choose another portfolio. In groups, report answers are sent to that
@@ -358,7 +391,7 @@ a recovery event ID (or imported iCalUID) to check before retrying.
   existing conference data explicitly.
 - Native cancellation saves a local snapshot. Restoration patches the original event
   when Google still retains it; it cannot recover purged events or promise to restore
-  guests Google discarded. Snapshots remain in the bot's SQLite database.
+  guests Google discarded. Snapshots remain in the bot's state store.
 - Import a private event copy using iCalUID; export paginated Google event JSON
   (not ICS); move default events between this chat's verified calendars; batch-patch
   up to 20 events with individual success/failure results.
@@ -597,7 +630,7 @@ or returns an empty name, the bot uses the first three words of the request.
 Responses, reports, typing indicators, and scheduled messages stay in the
 originating topic. Message search and recent-history tools support the current
 DM topic through `target=topic_thread`; `target=group` searches the whole chat.
-Conversation links persist in SQLite across restarts. Enable the BotFather
+Conversation links persist in the state store across restarts. Enable the BotFather
 option that lets users create threads if users should manage their own topics.
 
 ## Conversation context
@@ -634,7 +667,7 @@ generation. The configured deployments must support native compaction.
 
 When the API returns a `compaction` item, the bot retains that encrypted item
 and everything after it as the next context window. The compacted window and
-memory state are saved in SQLite, so continuation and replies to older
+memory state are saved in the state store, so continuation and replies to older
 checkpoints keep working across restarts.
 
 Tool results, including `web_search`, `search_chat`, and `read_web_page`
@@ -680,7 +713,8 @@ checkpoints.
 
 A confirmed message is published before embedding, so its text, attachment
 metadata, and reply links are readable while the embedding is pending. The
-SQLite journal provides durable delivery and embedding retries across restarts.
+journal in the state store provides durable delivery and embedding retries
+across restarts.
 Users and the bot share the same archive. The app restricts reads and search to
 the active chat and the requested topic scope. Previous bot messages can be
 recovered when Telegram includes them as a reply parent. Telegram must deliver
@@ -707,31 +741,30 @@ the marker.
 
 ### Importing a legacy archive
 
-Before December 2026 the archive lived in Qdrant, with the SQLite journal for
-recent messages. Without `OPENSEARCH_URL`, the code still runs in that mode,
-but Compose no longer runs Qdrant. To import such an archive:
+Before December 2026 the archive lived in Qdrant, with the message journal for
+recent messages. Compose no longer runs Qdrant. To import such an archive into
+a fresh index, after the [state import](#importing-sqlite-state):
 
-1. Stop the bot and any other archive writers, and back up the SQLite file and
-   the Qdrant collection. Point `QDRANT_URL` and `QDRANT_COLLECTION` at the
-   source collection, for example a restored snapshot.
+1. Stop the bot and any other archive writers, and back up the Qdrant
+   collection. Point `QDRANT_URL` and `QDRANT_COLLECTION` at the source
+   collection, for example a restored snapshot.
 2. Run `bun run migrate:message-archive --sources-stopped`, or inside Compose
    `docker compose run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
    Only use `--empty-qdrant` for a new installation with no Qdrant source.
 3. Start the bot.
 
 The importer reads the sources without changing them. It keeps an exact copy
-of each Qdrant point and SQLite journal row, including its original metadata,
+of each Qdrant point and journal row, including its original metadata,
 vectors, and deletion markers, checks each write by reading it back, and
 compares source and target totals before writing the verification marker.
-SQLite edits and deletions take precedence in the searchable view. Points
+Journal edits and deletions take precedence in the searchable view. Points
 stored with message ID 0 (guest commands) keep only their raw copy. Imported
 messages without a compatible 768-dimension vector are re-embedded by the bot
 in batches of up to 400 until none remain. Use a fresh index name if the
 source changed after a failed import. Messages that were never captured
 require a separate historical source to recover.
 
-SQLite still holds app settings, credits, reminders, checkpoints, the delivery
-journal, and existing image reference mappings.
+The bot's other state lives in the [state store](#state-store).
 
 Agents can follow up on any known result with `get_message_context`. Given a
 message ID and a radius from 1 to 10, it returns that many remembered messages
@@ -871,7 +904,7 @@ the media cache described below to get a Telegram file ID.
 
 Set `MEDIA_CACHE_CHAT_ID` to a private group or channel where the bot can send
 photos. Generated images are uploaded to that chat once, and their Telegram
-`file_id` values are stored in SQLite behind persistent `image_<uuid>` IDs.
+`file_id` values are stored in the state store behind persistent `image_<uuid>` IDs.
 Photos and image documents received from Telegram are registered directly from
 their existing `file_id` and use persistent `tg://photo` or `tg://document`
 references in live context and newly indexed message-search results. Telegram
@@ -897,7 +930,7 @@ saved checkpoint retains the repair and preserves inline images.
 
 Agents receive `![](tg://photo?id=IMAGE_ID)` from the image generation tool and
 can place those references anywhere in rich Markdown, including collages and
-slideshows. Before sending, the bot resolves every referenced ID from SQLite
+slideshows. Before sending, the bot resolves every referenced ID from the state store
 and supplies its Telegram file ID through the rich message `media` field.
 Normal, guest-inline, scheduled, and repeating-message delivery all resolve the
 same mappings.
@@ -921,7 +954,7 @@ becomes the message text before any other handler runs, so voice messages are
 stored, embedded, searched, and checked for agent names exactly like text. The
 stored history payload carries `type: "voice"`, and prompt XML marks them with
 `<message type="voice" ...>`. A failed transcription becomes
-`Inaudible voice message`. Successful transcripts are cached in SQLite by
+`Inaudible voice message`. Successful transcripts are cached in the state store by
 Telegram's `file_unique_id`, so replies to an old voice message reuse them.
 Without an `stt` deployment, voice messages stay plain `[voice]` media.
 
