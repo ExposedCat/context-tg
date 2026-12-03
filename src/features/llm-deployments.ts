@@ -6,7 +6,8 @@ export type LlmDeploymentId =
   | "router"
   | "image"
   | "image_small"
-  | "image_big";
+  | "image_big"
+  | "stt";
 export type LlmDeployment = {
   readonly id: LlmDeploymentId;
   deploymentName: string;
@@ -54,6 +55,11 @@ export const LLM_DEPLOYMENTS = {
     deploymentName: "",
     withReasoning: false,
   },
+  stt: {
+    id: "stt",
+    deploymentName: "",
+    withReasoning: false,
+  },
 } satisfies Record<string, LlmDeployment>;
 
 export const LLM_DEPLOYMENT_OPTIONS = [
@@ -65,6 +71,7 @@ export const LLM_DEPLOYMENT_OPTIONS = [
   LLM_DEPLOYMENTS.imageSmall,
   LLM_DEPLOYMENTS.imageBig,
   LLM_DEPLOYMENTS.image,
+  LLM_DEPLOYMENTS.stt,
 ] as const satisfies readonly LlmDeployment[];
 
 const LLM_DEPLOYMENT_BY_ID = {
@@ -76,6 +83,7 @@ const LLM_DEPLOYMENT_BY_ID = {
   image_small: LLM_DEPLOYMENTS.imageSmall,
   image_big: LLM_DEPLOYMENTS.imageBig,
   image: LLM_DEPLOYMENTS.image,
+  stt: LLM_DEPLOYMENTS.stt,
 } as const satisfies Record<LlmDeploymentId, LlmDeployment>;
 
 export function isLlmDeploymentId(value: string): value is LlmDeploymentId {

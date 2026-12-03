@@ -33,6 +33,7 @@ settings-model-judge = Судья
 settings-model-image = Резервная
 settings-model-image_small = Изображения: маленькая
 settings-model-image_big = Изображения: большая
+settings-model-stt = Распознавание речи
 settings-model-not-set = (не задано)
 settings-model-admin-only = Менять модели может только администратор бота.
 settings-model-updated = Теперь «{$model}» использует «{$deployment}» во всех чатах.
@@ -67,6 +68,7 @@ settings-usage-prices =
     Вызов инструмента · 1 кредит
     Веб-поиск · +1 кредит
     Генерация изображения · +5 кредитов за попытку (включая повторы)
+    Расшифровка голосового · 0,1 кредита
     Сброс ежедневно в 00:00 UTC.
 
 configure-button = Настроить
@@ -120,6 +122,7 @@ trolling-mode-clean = Без обзывательств
 
 configure-progress = Обновления о ходе работы
 configure-router = Умные ответы (автовыбор уместности и модели)
+configure-voice = Расшифровка голосовых (0,1 кредита за голосовое)
 settings-model-router = Маршрутизатор
 banish-confirmation = Автоматические ответы изгнаны из этой темы или чата. Прямые обращения по-прежнему работают.
 

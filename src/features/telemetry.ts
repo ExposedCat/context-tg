@@ -12,7 +12,8 @@ export type LlmProviderOperation =
   | "memo_pruning"
   | "embedding"
   | "image_generation"
-  | "image_edit";
+  | "image_edit"
+  | "transcription";
 
 export type LlmProviderResultTelemetry = {
   error_code?: string;

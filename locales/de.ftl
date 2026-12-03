@@ -33,6 +33,7 @@ settings-model-judge = Prüfer
 settings-model-image = Fallback
 settings-model-image_small = Bild Klein
 settings-model-image_big = Bild Groß
+settings-model-stt = Spracherkennung
 settings-model-not-set = (nicht festgelegt)
 settings-model-admin-only = Nur der Bot-Admin kann Modelle ändern.
 settings-model-updated = „{$model}“ verwendet jetzt „{$deployment}“ in allen Chats.
@@ -65,6 +66,7 @@ settings-usage-prices =
     Werkzeugaufruf · 1 Credit
     Websuche · +1 Credit
     Bilderzeugung · +5 Credits pro Versuch (auch Wiederholungen)
+    Sprachnachricht-Transkription · 0,1 Credit
     Täglicher Neustart um 00:00 UTC.
 
 configure-button = Konfigurieren
@@ -118,6 +120,7 @@ trolling-mode-clean = Ohne Beschimpfungen
 
 configure-progress = Fortschrittsmeldungen
 configure-router = Intelligente Antworten (Relevanzprüfung und Modellauswahl)
+configure-voice = Sprachnachrichten transkribieren (0,1 Credit pro Sprachnachricht)
 settings-model-router = Router
 banish-confirmation = Automatische Antworten sind in diesem Thema oder Chat verbannt. Direkte Anfragen funktionieren weiterhin.
 

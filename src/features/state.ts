@@ -105,6 +105,8 @@ function formatModelDisplayName(translate: Context["t"], id: string): string {
       return translate("settings-model-image_big");
     case "image":
       return translate("settings-model-image");
+    case "stt":
+      return translate("settings-model-stt");
     default:
       return id;
   }

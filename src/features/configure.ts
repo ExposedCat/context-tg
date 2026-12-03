@@ -12,6 +12,7 @@ import {
   getChatDebugMode,
   getChatProgressEnabled,
   getChatRouterEnabled,
+  getChatVoiceTranscriptionEnabled,
   getGlobalReasoningEffort,
   isLlmSettingsDeployment,
   type LlmSettingsDeployment,
@@ -19,6 +20,7 @@ import {
   persistChatDebugMode,
   persistChatProgressEnabled,
   persistChatRouterEnabled,
+  persistChatVoiceTranscriptionEnabled,
   persistGlobalReasoningEffort,
 } from "./llm-models.ts";
 import {
@@ -94,6 +96,13 @@ async function buildRichConfigureMessage(
       rows.push(
         `<p>${t("configure-router")} ${toggle(ctx, `router:${routerEnabled ? "off" : "on"}`, routerEnabled)}</p>`,
       );
+      const voiceEnabled = await getChatVoiceTranscriptionEnabled(
+        ctx.database,
+        chatId,
+      );
+      rows.push(
+        `<p>${t("configure-voice")} ${toggle(ctx, `voice:${voiceEnabled ? "off" : "on"}`, voiceEnabled)}</p>`,
+      );
       const calendarEnabled = await getCalendarMcpEnabled(ctx.database, chatId);
       rows.push(
         `<p>${t("configure-calendar-mcp")} ${toggle(ctx, `calendar:${chatId}:${calendarEnabled ? "off" : "on"}`, calendarEnabled)}</p>`,
@@ -124,7 +133,7 @@ async function buildRichConfigureMessage(
       ? `<ul>${items.join("")}</ul>`
       : `<p>${t("configure-no-emoji")}</p>`;
   } else if (page === "models") {
-    html = `<table><tr><th>${t("configure-kind")}</th><th>${t("configure-deployment")}</th></tr>${LLM_DEPLOYMENT_OPTIONS.map((model) => `<tr><td>${escapeHtml(model.id.startsWith("image") ? ctx.t(`settings-model-${model.id}`) : model.id)}</td><td>${escapeHtml(model.deploymentName || ctx.t("settings-model-not-set"))}</td></tr>`).join("")}</table><p>${t("configure-model-usage")}</p>`;
+    html = `<table><tr><th>${t("configure-kind")}</th><th>${t("configure-deployment")}</th></tr>${LLM_DEPLOYMENT_OPTIONS.map((model) => `<tr><td>${escapeHtml(model.id.startsWith("image") || model.id === "stt" ? ctx.t(`settings-model-${model.id}`) : model.id)}</td><td>${escapeHtml(model.deploymentName || ctx.t("settings-model-not-set"))}</td></tr>`).join("")}</table><p>${t("configure-model-usage")}</p>`;
   } else if (page === "trolling" || page === "proactive") {
     const status = await getMessageIntervalSettings(
       ctx.database,
@@ -226,7 +235,7 @@ configureComposer.callbackQuery(/^cfg:/, async (ctx) => {
     !ctx.from ||
     (!["menu", "finance"].includes(action) &&
       !(
-        ["progress", "calendar", "router"].includes(action) &&
+        ["progress", "calendar", "router", "voice"].includes(action) &&
         ctx.chat.type === "private"
       ) &&
       !(await canConfigureChat(ctx)))
@@ -280,6 +289,12 @@ configureComposer.callbackQuery(/^cfg:/, async (ctx) => {
     );
   } else if (action === "router" && (target === "on" || target === "off")) {
     await persistChatRouterEnabled(ctx.database, ctx.chat.id, target === "on");
+  } else if (action === "voice" && (target === "on" || target === "off")) {
+    await persistChatVoiceTranscriptionEnabled(
+      ctx.database,
+      ctx.chat.id,
+      target === "on",
+    );
   } else if (action === "debug" && (target === "on" || target === "off")) {
     await persistChatDebugMode(ctx.database, ctx.chat.id, target === "on");
   } else if (

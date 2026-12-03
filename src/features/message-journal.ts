@@ -126,6 +126,40 @@ export async function getRememberedMessage(
     : undefined;
 }
 
+// Rewrites a stored message unless a newer revision arrived meanwhile, and
+// marks it for reindexing.
+export async function updateRememberedMessage(
+  database: Database,
+  chatId: number,
+  messageId: number,
+  update: (message: MessageMetadata) => MessageMetadata | undefined,
+): Promise<boolean> {
+  const row = await database
+    .selectFrom("message_journal")
+    .select(["payload", "revision"])
+    .where("chat_id", "=", chatId)
+    .where("message_id", "=", messageId)
+    .executeTakeFirst();
+  const next = row?.payload
+    ? update(JSON.parse(row.payload) as MessageMetadata)
+    : undefined;
+  if (!row || !next) return false;
+
+  const result = await database
+    .updateTable("message_journal")
+    .set({
+      payload: JSON.stringify(next),
+      revision: crypto.randomUUID(),
+      observed_at: sql<number>`max(observed_at + 1, ${Date.now() * 1_000})`,
+      next_attempt_at: Date.now(),
+    })
+    .where("chat_id", "=", chatId)
+    .where("message_id", "=", messageId)
+    .where("revision", "=", row.revision)
+    .executeTakeFirst();
+  return result.numUpdatedRows === 1n;
+}
+
 export type RememberedMessagePage = {
   chatId: number;
   threadId?: MessageThreadScope;

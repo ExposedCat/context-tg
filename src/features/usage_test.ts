@@ -514,3 +514,33 @@ test("migration removes legacy reservations without changing usage", async () =>
     await db.destroy();
   }
 });
+
+test("voice transcription costs a tenth of a credit and needs that much left", async () => {
+  const db = await database();
+  const chatId = -1002027011999;
+  const ctx = {
+    database: db,
+    chat: { id: chatId, type: "supergroup" },
+    from: { id: 2 },
+    telemetry: { event: () => {} },
+  } as unknown as Context;
+  const tokens = Math.ceil(TOKENS_PER_CREDIT / 10);
+  try {
+    const charge = createCreditCharge(ctx);
+    await charge("voice_transcription");
+    strictEqual(
+      (await getUsageStatus(db, chatId)).used,
+      tokens / TOKENS_PER_CREDIT,
+    );
+
+    const { quota } = await getUsageStatus(db, chatId);
+    await db
+      .updateTable("credit_usage")
+      .set({ used: quota, text_tokens: -tokens + 1 })
+      .where("chat_id", "=", chatId)
+      .execute();
+    await rejects(charge("voice_transcription"), /Not enough credits/);
+  } finally {
+    await db.destroy();
+  }
+});

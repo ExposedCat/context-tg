@@ -3,6 +3,7 @@ import { escapeXml, escapeXmlAttribute } from "../utils/text.ts";
 
 export type PromptMessageAttributes = {
   id?: string | number;
+  type?: string;
   sender?: string;
   sender_id?: string | number;
   media_group_id?: string;

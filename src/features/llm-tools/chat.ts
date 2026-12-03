@@ -12,8 +12,10 @@ import {
   type MessageMetadata,
   type MessageSearchResult,
   type MessageThreadScope,
+  retryInaudibleVoiceMessages,
   waitForMessageIndexes,
 } from "../messages.ts";
+import { toVoiceTranscriptionCharge } from "../voice-transcription.ts";
 import type { FunctionToolRunner, LlmToolContext } from "./types.ts";
 import {
   getFiniteNumber,
@@ -212,6 +214,7 @@ function formatMessageData(
   if (message.forward_origin !== undefined)
     data.forward_origin = message.forward_origin;
   if (message.caption !== undefined) data.caption = message.caption;
+  if (message.transcript !== undefined) data.transcript = message.transcript;
   if (message.sender_is_bot !== undefined)
     data.sender_is_bot = message.sender_is_bot;
   if (message.sent_by_agent !== undefined)
@@ -245,6 +248,22 @@ function formatMessageData(
   }
 
   return data;
+}
+
+type ToolOptions = Parameters<FunctionToolRunner>[2];
+
+async function retryVoiceMessages<T extends MessageMetadata>(
+  messages: T[],
+  options: ToolOptions,
+): Promise<T[]> {
+  if (!options?.database || !options.api || !options.chargeCredits)
+    return messages;
+  return await retryInaudibleVoiceMessages(
+    options.database,
+    options.api,
+    messages,
+    toVoiceTranscriptionCharge(options.chargeCredits),
+  );
 }
 
 function formatMessagesJson(
@@ -327,8 +346,14 @@ export const executeSearchChat: FunctionToolRunner = async (
     },
     options?.database,
   );
+  const windows = await Promise.all(
+    results.map(async (window) => ({
+      ...window,
+      messages: await retryVoiceMessages(window.messages, options),
+    })),
+  );
 
-  return formatSearchWindowsJson(results);
+  return formatSearchWindowsJson(windows);
 };
 
 export const executeGetMessageContext: FunctionToolRunner = async (
@@ -361,7 +386,11 @@ export const executeGetMessageContext: FunctionToolRunner = async (
     threadId: getCurrentTopicScope(context),
   });
 
-  return formatMessageContextJson(messageId, radius, messages);
+  return formatMessageContextJson(
+    messageId,
+    radius,
+    await retryVoiceMessages(messages, options),
+  );
 };
 
 export const executeReadLastMessages: FunctionToolRunner = async (
@@ -385,5 +414,5 @@ export const executeReadLastMessages: FunctionToolRunner = async (
     threadId: getTargetThreadId(args?.target, context),
   });
 
-  return formatMessagesJson(messages);
+  return formatMessagesJson(await retryVoiceMessages(messages, options));
 };

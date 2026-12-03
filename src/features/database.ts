@@ -65,6 +65,10 @@ import {
   migrateUserSettings,
   type UserSettingsTable,
 } from "./user-settings.ts";
+import {
+  migrateVoiceTranscriptions,
+  type VoiceTranscriptionsTable,
+} from "./voice-transcription.ts";
 
 export type DatabaseSchema = {
   banished_automatic_responses: BanishedAutomaticResponsesTable;
@@ -94,6 +98,7 @@ export type DatabaseSchema = {
   memos: MemosTable;
   message_journal: MessageJournalTable;
   images: ImagesTable;
+  voice_transcriptions: VoiceTranscriptionsTable;
 };
 
 export type Database = Kysely<DatabaseSchema>;
@@ -130,6 +135,7 @@ export function initDatabase(databasePath = APP_ENV.SQLITE_PATH) {
     await migrateMemos(database);
     await migrateImages(database);
     await migrateMessageJournal(database);
+    await migrateVoiceTranscriptions(database);
     await loadLlmSettings(database);
 
     return database;

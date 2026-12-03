@@ -34,6 +34,7 @@ settings-model-judge = Judge
 settings-model-image = Fallback
 settings-model-image_small = Image Small
 settings-model-image_big = Image Big
+settings-model-stt = Speech-to-Text
 settings-model-not-set = (not set)
 settings-model-admin-only = Only the bot admin can change models.
 settings-model-updated = {$model} now uses {$deployment} in all chats.
@@ -66,6 +67,7 @@ settings-usage-prices =
     Tool use · 1 credit
     Web search · +1 credit
     Image generation · +5 credits per attempt (retries count)
+    Voice transcription · 0.1 credit per voice message
     Resets daily at 00:00 UTC.
 
 configure-button = Configure
@@ -118,6 +120,7 @@ trolling-mode-clean = Clean
 
 configure-progress = Progress updates
 configure-router = Smart replies (automatic relevance and model selection)
+configure-voice = Voice message transcription (0.1 credit per voice message)
 settings-model-router = Router
 banish-confirmation = Automatic replies are banished from this topic or chat. Direct requests still work.
 

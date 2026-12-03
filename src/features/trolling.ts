@@ -15,7 +15,10 @@ import {
   advanceMessageInterval,
   DEFAULT_INTERVAL_MESSAGE_COUNT,
 } from "./message-intervals.ts";
-import type { MessageMetadata } from "./messages.ts";
+import {
+  type MessageMetadata,
+  retryInaudibleVoiceMessages,
+} from "./messages.ts";
 import {
   createMessageReactionTracker,
   getMessageTopicScope,
@@ -31,6 +34,7 @@ import {
   createTextCreditCharge,
   hasUsageRemaining,
 } from "./usage.ts";
+import { toVoiceTranscriptionCharge } from "./voice-transcription.ts";
 
 type Sender = {
   id: number;
@@ -133,6 +137,7 @@ function formatContextMessage(message: MessageMetadata): string {
   return formatPromptMessageXml(
     {
       id: message.message_id,
+      type: message.type,
       sender: message.sender_name,
       sender_id: message.sender_id,
       media_group_id: message.media_group_id,
@@ -189,14 +194,17 @@ async function sendPeriodicTroll(
   if (await areAutomaticResponsesBanished(ctx.database, chatId, message))
     return;
   const topicScope = getMessageTopicScope(message, message.reply_to_message);
-  const messages = await readLastMessages(TROLLING_CONTEXT_MESSAGE_COUNT, {
-    database: ctx.database,
-    chatId,
-    messageId: message.message_id,
-    threadId: topicScope,
-  });
+  const storedMessages = await readLastMessages(
+    TROLLING_CONTEXT_MESSAGE_COUNT,
+    {
+      database: ctx.database,
+      chatId,
+      messageId: message.message_id,
+      threadId: topicScope,
+    },
+  );
 
-  if (messages.length === 0) {
+  if (storedMessages.length === 0) {
     return;
   }
 
@@ -206,6 +214,12 @@ async function sendPeriodicTroll(
   } catch {
     return;
   }
+  const messages = await retryInaudibleVoiceMessages(
+    ctx.database,
+    ctx.api,
+    storedMessages,
+    toVoiceTranscriptionCharge(chargeCredits),
+  );
   const telemetry = createLlmCallTelemetry(
     ctx.chat?.type,
     "normal",

@@ -23,6 +23,7 @@ import {
   createMessageIndexTransformer,
   messagesComposer,
   rememberIncomingMessages,
+  rememberVoiceBeforeTranscription,
   setIndexedTextMessageHandler,
   startMessageIndexDispatcher,
 } from "./features/messages.ts";
@@ -30,6 +31,7 @@ import { createPrivateTopicMiddleware } from "./features/private-topics.ts";
 import { startScheduleDispatcher } from "./features/schedules.ts";
 import { stateComposer } from "./features/state.ts";
 import type { BotTelemetryEvents } from "./features/telemetry.ts";
+import { voiceTranscriptionComposer } from "./features/voice-transcription.ts";
 import { delay } from "./utils/async.ts";
 
 const RUNNER_CONCURRENCY = 500;
@@ -160,6 +162,8 @@ export function initBot(token: string, database: Database) {
 
   bot.use(i18n);
 
+  bot.use(rememberVoiceBeforeTranscription);
+  bot.use(voiceTranscriptionComposer);
   bot.use(messagesComposer);
   bot.use(banishComposer);
   bot.use(emojiPacksComposer);

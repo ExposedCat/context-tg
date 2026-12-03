@@ -31,13 +31,20 @@ export class CreditLimitError extends Error {
   }
 }
 type UsageStatus = { used: number; quota: number; unlimited: boolean };
-type CreditKind = "request" | "tool" | "web_search" | "image_attempt";
+type CreditKind =
+  | "request"
+  | "tool"
+  | "web_search"
+  | "image_attempt"
+  | "voice_transcription";
 export type CreditCharge = (kind: CreditKind, tool?: string) => Promise<void>;
 const CREDIT_PRICES = {
   request: 1,
   tool: 1,
   web_search: 1,
   image_attempt: 5,
+  // Fractional prices are debited as their text-token equivalent.
+  voice_transcription: 0.1,
 } as const;
 
 export async function migrateUsage(database: Database) {
@@ -212,12 +219,36 @@ export async function consumeUsage(
     ok: result.rows.length > 0,
   };
 }
+async function consumeTextTokens(
+  database: Database,
+  chatId: number,
+  tokens: number,
+) {
+  const date = getUsageDate();
+  const remaining = availableTextTokens(chatId, date);
+  const result = await sql<{
+    used: number;
+  }>`insert into credit_usage (chat_id, usage_date, used, text_tokens)
+    select ${chatId}, ${date}, 0, ${tokens} where ${tokens} <= ${remaining}
+    on conflict (chat_id, usage_date) do update set text_tokens = credit_usage.text_tokens + ${tokens}
+    returning used`.execute(database);
+  return {
+    ...(await getUsageStatus(database, chatId, date)),
+    ok: result.rows.length > 0,
+  };
+}
 export function createCreditCharge(ctx: Context, guest = false): CreditCharge {
   if (isBotAdmin(ctx)) return async () => {};
   const owner = getUsageOwner(ctx, guest);
   return async (kind, tool) => {
     const amount = CREDIT_PRICES[kind];
-    const status = await consumeUsage(ctx.database, owner, amount);
+    const status = Number.isInteger(amount)
+      ? await consumeUsage(ctx.database, owner, amount)
+      : await consumeTextTokens(
+          ctx.database,
+          owner,
+          Math.ceil(amount * TOKENS_PER_CREDIT),
+        );
     if (!status.ok) throw new CreditLimitError(status, amount);
     ctx.telemetry.event("credit_usage", {
       credits: amount,

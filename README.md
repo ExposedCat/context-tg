@@ -933,6 +933,35 @@ selects `small` (the default) or `big`; an unset or failed primary uses the fall
 edits, use `/images/edits`. All image requests use `moderation: "low"`. Separate
 image endpoint and API key variables are no longer used.
 
+## Voice messages
+
+Set `/model stt DEPLOYMENT_NAME` (for example an Azure `gpt-4o-mini-transcribe`
+deployment) to transcribe voice messages through `/audio/transcriptions` under
+the shared `LLM_BASE_URL`, with the usual fallback credentials. The transcript
+becomes the message text before any other handler runs, so voice messages are
+stored, embedded, searched, and checked for agent names exactly like text. The
+stored history payload carries `type: "voice"`, and prompt XML marks them with
+`<message type="voice" ...>`. A failed transcription becomes
+`Inaudible voice message`. Successful transcripts are cached in SQLite by
+Telegram's `file_unique_id`, so replies to an old voice message reuse them.
+Without an `stt` deployment, voice messages stay plain `[voice]` media.
+
+Transcription is on by default and can be turned off per chat under
+`/settings` (“Voice message transcription”); disabled chats keep plain `[voice]`
+media. Each new transcription costs the chat 0.1 credit (`voice_transcription`,
+debited as its text-token equivalent), charged before the request, so failed
+attempts still count. Cached transcripts and voice messages from the bot admin
+are free. When the chat is out of credits, or the file exceeds Telegram's 20 MB
+bot download limit, the message becomes `Inaudible voice message` without
+calling the API.
+
+Inaudible messages are stored with `inaudible: true` and the voice's
+`file_unique_id`. Whenever one resurfaces — in chat search, message context,
+last-message reads, stored reply chains, or proactive and trolling context — the
+bot retries the transcription, charging whoever's request is reading it. A
+successful retry replaces the placeholder in the stored history and reindexes
+the message. Replying to an inaudible voice message retries it the same way.
+
 ## Trolling tone
 
 Each chat can select one of three modes using the existing buttons under

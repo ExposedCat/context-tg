@@ -11,12 +11,14 @@ import {
   saveImageFileId,
   stripRichMessageImages,
 } from "./images.ts";
+import { getChatVoiceTranscriptionEnabled } from "./llm-models.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import {
   getDueMessageIndexes,
   getPendingMessageIndex,
   saveMessageForIndexing,
   setMessageIndexRetry,
+  updateRememberedMessage,
 } from "./message-journal.ts";
 import {
   attachMessageVector,
@@ -36,6 +38,14 @@ import {
   type TelegramRichMessage,
 } from "./telegram-message-content.ts";
 import { emitLlmProviderAttempt } from "./telemetry.ts";
+import {
+  getCachedVoiceTranscript,
+  getVoiceTranscript,
+  INAUDIBLE_VOICE_MESSAGE,
+  isInaudibleVoiceMessage,
+  isTranscribedVoiceMessage,
+  type VoiceTranscriptionCharge,
+} from "./voice-transcription.ts";
 
 const ATTACHMENT_KEYS = [
   "animation",
@@ -156,11 +166,14 @@ export type MessageMetadata = {
   text: string;
   type?: string;
   caption?: string;
+  transcript?: string;
   forward_origin?: ForwardOrigin;
   edited_at?: number;
   sender_is_bot?: boolean;
   sent_by_agent?: true;
   telegram?: Omit<RememberedMessage, "reply_to_message">;
+  // The voice could not be transcribed yet; reads retry it.
+  inaudible?: true;
   date: string;
   date_timestamp: number;
   sender_name: string;
@@ -1200,30 +1213,42 @@ async function buildMessageMetadata(
     const reference = attachment.file_id && images.get(attachment.file_id);
     return reference ? { ...attachment, reference } : attachment;
   });
+  const isVoice = isTranscribedVoiceMessage(message);
   const content = await formatRememberedMessageContent(
     database,
     message,
-    media,
+    isVoice ? media.filter(({ type }) => type !== "voice") : media,
     images,
   );
   const forwardedFromName = getForwardedFromName(message);
   const threadId = getMessageThreadId(message);
   const replyToMessageId = getReplyToMessageId(message);
   const { reply_to_message: _, ...telegram } = message;
+  const voiceFile = media.find(({ type }) => type === "voice");
+  const transcript =
+    isVoice && !isInaudibleVoiceMessage(message) && voiceFile?.file_unique_id
+      ? await getCachedVoiceTranscript(database, voiceFile.file_unique_id)
+      : undefined;
   return {
     text: forwardedFromName
       ? `Forwarded from ${JSON.stringify(forwardedFromName)}\n${content}`
       : content,
     type:
-      media[0]?.type ??
-      OTHER_CONTENT_KEYS.find((key) => message[key] !== undefined) ??
-      (message.rich_message ? "rich_message" : "text"),
+      message.voice || isVoice
+        ? "voice"
+        : (media[0]?.type ??
+          OTHER_CONTENT_KEYS.find((key) => message[key] !== undefined) ??
+          (message.rich_message ? "rich_message" : "text")),
     ...(message.caption !== undefined && { caption: message.caption }),
+    ...(transcript !== undefined && { transcript }),
     ...(APP_ENV.OPENSEARCH_URL && { telegram }),
     forward_origin: getForwardOrigin(message),
     ...(message.edit_date !== undefined && { edited_at: message.edit_date }),
     ...(sender?.is_bot !== undefined && { sender_is_bot: sender.is_bot }),
     ...(sentByAgent && { sent_by_agent: true as const }),
+    ...(isVoice && isInaudibleVoiceMessage(message)
+      ? { inaudible: true as const }
+      : {}),
     date: new Date(message.date * 1000).toISOString(),
     date_timestamp: message.date,
     sender_name: sender ? getSenderName(sender) : String(chatId),
@@ -1805,6 +1830,86 @@ export function createMessageIndexTransformer(
   };
 }
 
+function withVoiceTranscript<T extends MessageMetadata>(
+  message: T,
+  transcript: string,
+): T {
+  const { inaudible: _, ...rest } = message;
+  return {
+    ...rest,
+    transcript,
+    text: message.text.replace(INAUDIBLE_VOICE_MESSAGE, () => transcript),
+  } as T;
+}
+
+async function storeVoiceTranscript(
+  database: Database,
+  chatId: number,
+  messageId: number,
+  transcript: string,
+  api?: Api,
+): Promise<void> {
+  const updated = await updateRememberedMessage(
+    database,
+    chatId,
+    messageId,
+    (stored) =>
+      stored.inaudible ? withVoiceTranscript(stored, transcript) : undefined,
+  );
+  if (updated) {
+    await publishNewMessage(database, chatId, messageId);
+    void queueMessageIndex(database, chatId, messageId, api);
+  }
+}
+
+// Stored voice messages that could not be transcribed get another paid
+// attempt whenever they surface in search results or agent context.
+export async function retryInaudibleVoiceMessages<T extends MessageMetadata>(
+  database: Database,
+  api: Api,
+  messages: readonly T[],
+  charge: VoiceTranscriptionCharge,
+): Promise<T[]> {
+  return await Promise.all(
+    messages.map(async (message) => {
+      const voice = message.inaudible
+        ? message.media?.find((media) => media.type === "voice")
+        : undefined;
+      if (
+        !voice?.file_id ||
+        !voice.file_unique_id ||
+        !(await getChatVoiceTranscriptionEnabled(database, message.chat_id))
+      )
+        return message;
+
+      try {
+        const transcript = await getVoiceTranscript(
+          database,
+          api,
+          { file_id: voice.file_id, file_unique_id: voice.file_unique_id },
+          charge,
+        );
+        if (!transcript) return message;
+        await storeVoiceTranscript(
+          database,
+          message.chat_id,
+          message.message_id,
+          transcript,
+          api,
+        );
+        return withVoiceTranscript(message, transcript);
+      } catch (error) {
+        logError("Failed to retry voice transcription", {
+          chatId: message.chat_id,
+          messageId: message.message_id,
+          error,
+        });
+        return message;
+      }
+    }),
+  );
+}
+
 function getRememberableUpdate(ctx: Context) {
   const { update } = ctx;
   return (
@@ -1816,6 +1921,18 @@ function getRememberableUpdate(ctx: Context) {
       ? update.guest_message
       : undefined)
   );
+}
+
+export async function rememberVoiceBeforeTranscription(
+  ctx: Context,
+  next: () => Promise<void>,
+): Promise<void> {
+  if (APP_ENV.OPENSEARCH_URL) {
+    const message = getRememberableUpdate(ctx);
+    if (message?.voice || message?.reply_to_message?.voice)
+      await rememberIncomingMessages(ctx);
+  }
+  await next();
 }
 
 export async function rememberIncomingMessages(
@@ -1835,6 +1952,25 @@ export async function rememberIncomingMessages(
   // omit information such as its own parent, so keep any existing record.
   if (reply?.chat?.id === message.chat.id) {
     await rememberTelegramMessage(ctx.database, reply, true, ctx.api);
+    // A reply can transcribe a voice whose stored copy is still inaudible.
+    const voice = reply.voice;
+    const transcript =
+      voice &&
+      isTranscribedVoiceMessage(reply) &&
+      !isInaudibleVoiceMessage(reply)
+        ? await getCachedVoiceTranscript(ctx.database, voice.file_unique_id)
+        : undefined;
+    if (transcript !== undefined) {
+      await storeVoiceTranscript(
+        ctx.database,
+        reply.chat.id,
+        reply.message_id,
+        transcript,
+        ctx.api,
+      ).catch((error) =>
+        logError("Failed to store a reply's voice transcript", { error }),
+      );
+    }
   }
   return recorded;
 }

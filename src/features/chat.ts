@@ -1,5 +1,5 @@
 import { createDebug } from "@grammyjs/debug";
-import { Composer, InputFile } from "grammy";
+import { type Api, Composer, InputFile } from "grammy";
 import type { Context } from "../bot.ts";
 import {
   getRichMarkdownVisualBlocks,
@@ -94,7 +94,11 @@ import { MediaGroupCollector } from "./media-group-collector.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import { advanceMessageInterval } from "./message-intervals.ts";
 import { getRememberedMessage } from "./message-journal.ts";
-import { type MessageMetadata, rememberTelegramMessage } from "./messages.ts";
+import {
+  type MessageMetadata,
+  rememberTelegramMessage,
+  retryInaudibleVoiceMessages,
+} from "./messages.ts";
 import { PROACTIVE_TRIGGER_CHANCE } from "./proactive.ts";
 import {
   AGENT_STOP_REASON,
@@ -140,6 +144,7 @@ import {
   type Thread,
 } from "./threads.ts";
 import {
+  type CreditCharge,
   createCreditCharge,
   createTextCreditCharge,
   getUsageOwner,
@@ -147,6 +152,10 @@ import {
   hasUsageRemaining,
   parseGuestUsageCommand,
 } from "./usage.ts";
+import {
+  isTranscribedVoiceMessage,
+  toVoiceTranscriptionCharge,
+} from "./voice-transcription.ts";
 
 type LlmContextMessage = ForwardedMessage & {
   message_id?: number;
@@ -381,7 +390,7 @@ function getStickerMarker(
 function getUnsupportedCaptionedMediaLabel(
   message: LlmContextMessage,
 ): string | undefined {
-  if (hasImageAttachments(message)) {
+  if (hasImageAttachments(message) || isTranscribedVoiceMessage(message)) {
     return undefined;
   }
 
@@ -670,6 +679,7 @@ function getMessageXmlAttributes(
 
   return {
     id: message?.message_id,
+    type: isTranscribedVoiceMessage(message) ? "voice" : undefined,
     sender: getMessageSenderName(message, senderFallback),
     sender_id: getMessageSenderId(message),
     media_group_id: message?.media_group_id,
@@ -827,6 +837,7 @@ async function buildReplyRequestMessages(
   replyContext: LlmContextMessage | undefined,
   imageMessages: LlmContextMessage[] = [message],
   includeStoredReplyChain = true,
+  voice?: { api: Api; charge: CreditCharge },
 ): Promise<LlmRequestSourceMessage[]> {
   const currentMessageText = await formatCurrentLlmMessage(
     database,
@@ -837,9 +848,17 @@ async function buildReplyRequestMessages(
   );
   const quoteText = getQuoteReplyContextText(message);
   const reply = getActualReply(message);
-  const [storedReply, ...ancestors] = includeStoredReplyChain
+  const chain = includeStoredReplyChain
     ? await getRememberedReplyChain(database, message, reply)
     : [];
+  const [storedReply, ...ancestors] = voice
+    ? await retryInaudibleVoiceMessages(
+        database,
+        voice.api,
+        chain,
+        toVoiceTranscriptionCharge(voice.charge),
+      )
+    : chain;
   const deliveredReplyText =
     replyContext && (!quoteText || hasImageAttachments(replyContext))
       ? await formatRegularLlmMessage(
@@ -2294,7 +2313,8 @@ async function trySteerChatRequest(
       await ctx.reply(inputError, getReplyDeliveryOptions(message, undefined));
       return true;
     }
-    await createCreditCharge(ctx, false)("request");
+    const chargeCredits = createCreditCharge(ctx, false);
+    await chargeCredits("request");
     const request = await buildLlmRequestInputs(
       ctx,
       await buildReplyRequestMessages(
@@ -2303,6 +2323,8 @@ async function trySteerChatRequest(
         text,
         getReplyContext(message, getActualReply(message)),
         imageMessages,
+        true,
+        { api: ctx.api, charge: chargeCredits },
       ),
       target.signal,
     );
@@ -2722,6 +2744,8 @@ async function handleChatRequest(
                 text,
                 replyContext,
                 options.imageMessages,
+                true,
+                { api: ctx.api, charge: chargeCredits },
               ),
               taskAbortController.signal,
             );
@@ -2750,6 +2774,8 @@ async function handleChatRequest(
                     text,
                     replyContext,
                     options.imageMessages,
+                    true,
+                    { api: ctx.api, charge: chargeCredits },
                   ))),
             taskAbortController.signal,
           );
@@ -3193,6 +3219,7 @@ async function handleGuestChatRequest(
         replyContext,
         imageMessages,
         ctx.chat.type === "supergroup",
+        { api: ctx.api, charge: chargeCredits },
       ),
     );
     let llmResponse = await requestLlm(
@@ -3301,6 +3328,7 @@ function formatStoredMessageXml(message: MessageMetadata): string {
   return formatPromptMessageXml(
     {
       id: message.message_id,
+      type: message.type,
       sender: message.sender_name,
       sender_id: message.sender_id,
       media_group_id: message.media_group_id,
@@ -3397,10 +3425,16 @@ async function sendProactiveAgentResponse(
     return;
   }
 
+  const contextMessages = await retryInaudibleVoiceMessages(
+    ctx.database,
+    ctx.api,
+    messages,
+    toVoiceTranscriptionCharge(createCreditCharge(ctx, false)),
+  );
   await handleChatRequest(ctx, textMessage, PROACTIVE_TASK_TEXT, {
     silentQuota: true,
     proactive: true,
-    requestMessages: buildProactiveRequestMessages(messages),
+    requestMessages: buildProactiveRequestMessages(contextMessages),
     taskText: PROACTIVE_TASK_TEXT,
     threadId,
     tools: getProactiveTools(),

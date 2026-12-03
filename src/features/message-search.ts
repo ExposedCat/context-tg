@@ -43,7 +43,9 @@ function copyMessageMetadata(message: MessageMetadata): MessageMetadata {
     chat_id: message.chat_id,
     message_id: message.message_id,
     ...(message.type !== undefined && { type: message.type }),
+    ...(message.inaudible !== undefined && { inaudible: message.inaudible }),
     ...(message.caption !== undefined && { caption: message.caption }),
+    ...(message.transcript !== undefined && { transcript: message.transcript }),
     ...(message.forward_origin !== undefined && {
       forward_origin: message.forward_origin,
     }),

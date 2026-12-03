@@ -8,7 +8,7 @@ import {
 
 type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 export type ReasoningSetting = ReasoningEffort | null;
-type StoredChatLlmSettingKey = "debug" | "progress" | "router";
+type StoredChatLlmSettingKey = "debug" | "progress" | "router" | "voice";
 export type LlmSettingsDeployment = LlmDeploymentId | "all";
 export type LlmSettingsTable = {
   key: string;
@@ -275,6 +275,29 @@ export async function getChatRouterEnabled(
 ): Promise<boolean> {
   return (
     (await getDirectChatLlmSetting(database, chatId, "all", "router")) === "on"
+  );
+}
+
+export async function getChatVoiceTranscriptionEnabled(
+  database: LlmSettingsDatabase,
+  chatId: number,
+): Promise<boolean> {
+  return (
+    (await getDirectChatLlmSetting(database, chatId, "all", "voice")) !== "off"
+  );
+}
+
+export async function persistChatVoiceTranscriptionEnabled(
+  database: LlmSettingsDatabase,
+  chatId: number,
+  enabled: boolean,
+): Promise<void> {
+  await persistChatLlmSetting(
+    database,
+    chatId,
+    "all",
+    "voice",
+    enabled ? "on" : "off",
   );
 }
 
