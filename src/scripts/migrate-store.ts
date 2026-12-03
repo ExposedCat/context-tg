@@ -26,6 +26,10 @@ import {
 } from "../features/store/schema.ts";
 
 const BATCH_SIZE = 200;
+// Conversation snapshots reach tens of megabytes, so batches are also
+// bounded by size.
+const BATCH_BYTES = 4 * 1024 * 1024;
+const RETRY_DELAYS_MS = [2_000, 5_000, 15_000];
 const PRECOPY_ID = "store:precopy";
 // Rows changed this close to the pre-copy start are copied again in full.
 const PRECOPY_MARGIN_MS = 10 * 60_000;
@@ -35,6 +39,36 @@ const FINGERPRINTS: Record<string, readonly string[]> = {
 };
 
 type Totals = Record<string, number>;
+
+function isTransient(error: unknown): boolean {
+  const detail = error as { name?: string; status?: number };
+  return (
+    detail?.name === "TimeoutError" ||
+    error instanceof TypeError ||
+    (typeof detail?.status === "number" && detail.status >= 500)
+  );
+}
+
+/** Retries idempotent steps that failed for transient reasons. */
+async function withRetry<T>(step: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await step();
+    } catch (error) {
+      const wait = RETRY_DELAYS_MS[attempt];
+      if (wait === undefined || !isTransient(error)) throw error;
+      log("retrying after", (error as Error).name, (error as Error).message);
+      await Bun.sleep(wait);
+    }
+  }
+}
+
+function rowBytes(row: Row): number {
+  let bytes = 0;
+  for (const value of Object.values(row))
+    bytes += typeof value === "string" ? value.length : 16;
+  return bytes;
+}
 
 function log(...args: unknown[]) {
   console.log(new Date().toISOString(), ...args);
@@ -168,10 +202,18 @@ async function syncLazyTable(
   let total = 0;
   let written = 0;
   let batch: Row[] = [];
+  let batchBytes = 0;
   const flush = async () => {
     if (batch.length === 0) return;
     const rows = batch.map((raw) => toStoreRow(table, raw));
     batch = [];
+    batchBytes = 0;
+    await withRetry(() => syncRows(rows));
+    total += rows.length;
+    if (Math.floor(total / 5_000) !== Math.floor((total - rows.length) / 5_000))
+      log(table.name, { total, written });
+  };
+  const syncRows = async (rows: Row[]) => {
     const ids = rows.map((row) => getRowId(table, row));
     const current = await getStored(table, ids, fingerprint);
     const changed = rows.filter((row, index) => {
@@ -206,14 +248,13 @@ async function syncLazyTable(
           );
       written += changed.length;
     }
-    total += rows.length;
-    if (total % 5_000 < BATCH_SIZE) log(table.name, { total, written });
   };
   for (const row of sqlite
     .query(`select * from "${table.name}"`)
     .iterate() as IterableIterator<Row>) {
     batch.push(row);
-    if (batch.length >= BATCH_SIZE) await flush();
+    batchBytes += rowBytes(row);
+    if (batch.length >= BATCH_SIZE || batchBytes >= BATCH_BYTES) await flush();
   }
   await flush();
   return { total, written };
