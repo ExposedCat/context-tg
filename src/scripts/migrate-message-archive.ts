@@ -29,6 +29,9 @@ type ImportMessage = ArchiveMessage & { import_run: string };
 type Write = { id: string; document: Record<string, unknown> };
 
 const BATCH_SIZE = 200;
+// Qdrant pages are read in order while this many batches are written and
+// verified at once.
+const CONCURRENT_BATCHES = 4;
 
 async function getDocuments<T>(ids: string[]): Promise<Map<string, T>> {
   if (ids.length === 0) return new Map();
@@ -165,6 +168,8 @@ async function importQdrant(run: string): Promise<number> {
   const expected = await qdrantCount();
   let scanned = 0;
   let offset: string | number | undefined;
+  const claims = new Map<string, { legacyId: string; done?: Promise<void> }>();
+  const inFlight: Promise<void>[] = [];
   do {
     const { result } = await qdrantRequest<{
       points: LegacyPoint[];
@@ -201,27 +206,42 @@ async function importQdrant(run: string): Promise<number> {
       };
       return [{ id, document, legacyId }];
     });
-    const copies = await getDocuments<ImportMessage>([
-      ...new Set(batch.map(({ id }) => id)),
-    ]);
+    // Every point keeps its verbatim source copy. When several points represent
+    // the same Telegram message, the highest legacy ID becomes the message
+    // document. Claims are planned in page order before any write starts, and
+    // a batch replacing an earlier batch's document waits for that write.
     const changes = new Map<string, ImportMessage>();
+    const earlier = new Set<Promise<void>>();
     for (const { id, document, legacyId } of batch) {
-      const current = changes.get(id) ?? copies.get(id);
-      // A point is kept verbatim even if another point represents the same Telegram message.
-      if (current?.import_run !== run || (current.legacy_id ?? "") < legacyId)
-        changes.set(id, document);
+      const claim = claims.get(id);
+      if (claim && claim.legacyId >= legacyId) continue;
+      if (claim?.done) earlier.add(claim.done);
+      changes.set(id, document);
+      claims.set(id, { legacyId });
     }
     const writes: Write[] = [
       ...sources,
       ...[...changes].map(([id, document]) => ({ id, document })),
     ];
-    if (writes.length > 0) await writeAndVerify(writes);
+    const done = (async () => {
+      await Promise.all(earlier);
+      if (writes.length > 0) await writeAndVerify(writes);
+    })();
+    // Failures surface when the batch is awaited below.
+    done.catch(() => {});
+    for (const id of changes.keys()) {
+      const claim = claims.get(id);
+      if (claim) claim.done = done;
+    }
+    inFlight.push(done);
+    if (inFlight.length >= CONCURRENT_BATCHES) await inFlight.shift();
     scanned += result.points.length;
     const next = result.next_page_offset ?? undefined;
     if (next !== undefined && next === offset)
       throw new Error("Qdrant scroll did not advance.");
     offset = next;
   } while (offset !== undefined);
+  await Promise.all(inFlight);
 
   if (scanned !== expected || (await qdrantCount()) !== expected)
     throw new Error(

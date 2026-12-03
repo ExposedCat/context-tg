@@ -47,6 +47,8 @@ test.skipIf(!testUrl)(
         id: `legacy-${offset}`,
         payload: legacy(100 + offset, "Indexed legacy message"),
       })),
+      // A later page holds a newer point for message 101.
+      { id: "newer-101", payload: legacy(101, "Newer legacy copy") },
     ];
     let sourceRequests = 0;
     const qdrant = Bun.serve({
@@ -121,7 +123,7 @@ test.skipIf(!testUrl)(
         false,
       );
       deepStrictEqual(await migrateMessageArchive(Bun.env.SQLITE_PATH, false), {
-        qdrant: 516,
+        qdrant: 517,
         sqlite: 3,
         messages: 516,
       });
@@ -137,6 +139,12 @@ test.skipIf(!testUrl)(
       deepStrictEqual(
         await readMessagesByIds([0], { database: db, chatId }),
         [],
+      );
+      deepStrictEqual(
+        (await readMessagesByIds([101], { database: db, chatId })).map(
+          ({ text }) => text,
+        ),
+        ["Newer legacy copy"],
       );
 
       // Points without a compatible vector are re-embedded in batches.
