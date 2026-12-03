@@ -1,7 +1,7 @@
 import { Composer } from "grammy";
 import type { Context } from "../bot.ts";
 import { canConfigureChat, isBotAdmin } from "./authorization.ts";
-import { replyWithResumeTask } from "./chat.ts";
+import { replyWithResumeTask, replyWithStopTask } from "./chat.ts";
 import { configureComposer } from "./configure.ts";
 import {
   isLlmDeploymentId,
@@ -112,6 +112,10 @@ function formatModelDisplayName(translate: Context["t"], id: string): string {
 
 stateComposer.command("tasks", async (ctx) => {
   await replyWithRecentTasks(ctx);
+});
+
+stateComposer.command("stop", async (ctx) => {
+  await replyWithStopTask(ctx);
 });
 
 stateComposer.command("schedule", async (ctx) => {

@@ -4,6 +4,7 @@ command-settings-description = Изменить настройки чата и �
 command-banish-description = Отключить автоматические ответы в этой теме или чате
 command-packs-description = Показать наборы эмодзи
 command-tasks-description = Показать последние задачи
+command-stop-description = Остановить вашу последнюю задачу или ветку в ответе
 command-schedule-description = Показать будущие сообщения
 command-usage-description = Показать лимиты
 
@@ -127,8 +128,12 @@ help-message =
     /banish — отключить проактивные ответы в этой теме
 
     Последние задачи: /tasks
+    /stop — остановить вашу последнюю задачу; ответом на сообщение — его ветку
     Запланированные сообщения: /schedule
     Ваш расход и лимиты: /usage
 
     Настроить /calendar чата
     Настроить /emoji
+
+stop-no-task = У вас нет запущенных задач.
+stop-no-thread-task = В этой ветке нет запущенных задач.

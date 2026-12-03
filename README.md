@@ -479,7 +479,11 @@ stream is not automatically replayed; uncommitted updates remain in its resume
 checkpoint.
 
 Use `/tasks` to find the cancellation link `/cancel_<message-id>` for a running
-normal chat task. Cancellation aborts its active model connection and any tools
+normal chat task. `/stop` cancels the sender's most recently started running
+task, skipping proactive responses. Sent as a reply, it instead cancels the
+running tasks of the replied message's thread, whoever started them. In groups
+that thread is the reply chain, so other conversations in the same forum topic
+keep running; in private chats it is the whole topic. Cancellation aborts its active model connection and any tools
 using the task's signal, even while the stream is waiting for its next event.
 This already works for non-streamed requests too. Stopping the connection asks
 the provider to stop a foreground generation; tokens already generated remain

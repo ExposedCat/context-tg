@@ -61,6 +61,7 @@ const BOT_COMMANDS = [
   },
   { command: "packs", descriptionKey: "command-packs-description" },
   { command: "tasks", descriptionKey: "command-tasks-description" },
+  { command: "stop", descriptionKey: "command-stop-description" },
   { command: "schedule", descriptionKey: "command-schedule-description" },
   {
     command: "calendar",

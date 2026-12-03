@@ -4,6 +4,7 @@ command-settings-description = Chat- und persönliche Einstellungen ändern
 command-banish-description = Automatische Antworten in diesem Thema oder Chat deaktivieren
 command-packs-description = Emoji-Pakete anzeigen
 command-tasks-description = Letzte Aufgaben zeigen
+command-stop-description = Letzte Aufgabe oder per Antwort einen Thread stoppen
 command-schedule-description = Kommende Nachrichten zeigen
 command-usage-description = Nutzungslimits zeigen
 
@@ -125,8 +126,12 @@ help-message =
     /banish schaltet proaktive Antworten in diesem Thread ab
 
     Letzte /tasks ansehen
+    Mit /stop deine letzte Aufgabe stoppen, als Antwort den Thread der Nachricht
     Mit /schedule geplante Nachrichten ansehen
     Deine /usage und Limits ansehen
 
     /calendar des Chats konfigurieren
     /emoji konfigurieren
+
+stop-no-task = Du hast keine laufenden Aufgaben.
+stop-no-thread-task = In diesem Thread läuft keine Aufgabe.

@@ -3089,3 +3089,360 @@ test("stop_pending_threads interrupts the chat, leaves a working resume command,
     await database.destroy();
   }
 });
+
+test("/stop cancels the sender's latest task or one reply chain in a forum topic", async () => {
+  const { setLlmDeploymentName } = await import("./llm-deployments.ts");
+  const { getTask } = await import("./tasks.ts");
+  const { stateComposer } = await import("./state.ts");
+  const { saveMessageForIndexing } = await import("./message-journal.ts");
+  const database = await initDatabase()();
+  const i18n = new I18n({ directory: "locales", defaultLocale: "en" });
+  const originalFetch = globalThis.fetch;
+  const topic = 5;
+  const chat = {
+    id: -600,
+    type: "supergroup",
+    title: "Test",
+    is_forum: true,
+  } as const;
+  const bot = {
+    id: 42,
+    is_bot: true,
+    username: "test_bot",
+    first_name: "Test",
+  } as Context["me"];
+  const sent: [number | undefined, string][] = [];
+  const api = new Api("test");
+  api.sendChatAction = async () => true;
+  api.sendMessage = async (_, text, options) => {
+    sent.push([options?.reply_parameters?.message_id, text]);
+    return { message_id: 1000 + sent.length, date: 0, chat, text };
+  };
+  const context = (
+    id: number,
+    userId: number,
+    text: string,
+    replyTo?: number,
+  ) => {
+    const ctx = new GrammyContext(
+      {
+        update_id: id,
+        message: {
+          message_id: id,
+          message_thread_id: topic,
+          is_topic_message: true,
+          date: 0,
+          chat,
+          text,
+          from: { id: userId, is_bot: false, first_name: `User ${userId}` },
+          ...(text.startsWith("/") && {
+            entities: [
+              {
+                type: "bot_command",
+                offset: 0,
+                length: text.split(" ")[0].length,
+              },
+            ],
+          }),
+          // Messages without an explicit reply implicitly reply to the topic.
+          reply_to_message: {
+            message_id: replyTo ?? topic,
+            message_thread_id: topic,
+            is_topic_message: true,
+            date: 0,
+            chat,
+            ...(replyTo === undefined
+              ? {
+                  forum_topic_created: {
+                    name: "Topic",
+                    icon_color: 0,
+                  },
+                }
+              : {
+                  text: "Earlier",
+                  from: { id: 3, is_bot: false, first_name: "Other" },
+                }),
+          },
+        },
+      } as never,
+      api,
+      bot,
+    ) as Context;
+    ctx.database = database;
+    ctx.t = ((key: string) => i18n.t("en", key)) as Context["t"];
+    ctx.telemetry = { event: () => {} } as Context["telemetry"];
+    return ctx;
+  };
+  const handle = (ctx: Context) =>
+    stateComposer.middleware()(ctx, async () => {
+      await chatComposer.middleware()(ctx, async () => {});
+    });
+  let started = Promise.withResolvers<void>();
+  globalThis.fetch = (async (url, init) => {
+    const request = new Request(url, init);
+    started.resolve();
+    return new Promise<Response>((_, reject) =>
+      request.signal.addEventListener(
+        "abort",
+        () => reject(request.signal.reason),
+        { once: true },
+      ),
+    );
+  }) as typeof fetch;
+  const status = async (message_id: number) =>
+    (await getTask(database, { chat_id: chat.id, message_id }))?.status;
+  const start = async (id: number, userId: number, replyTo?: number) => {
+    started = Promise.withResolvers<void>();
+    const pending = handle(context(id, userId, "laylo answer slowly", replyTo));
+    await started.promise;
+    // Wrapped so awaiting the start does not wait for the whole request.
+    return { pending };
+  };
+  try {
+    setLlmDeploymentName("big", "test-model");
+    // An earlier exchange in the topic: message 2 replies to message 1.
+    for (const [message_id, reply_to_message_id] of [
+      [1, undefined],
+      [2, 1],
+    ] as const)
+      await saveMessageForIndexing(
+        database,
+        chat.id,
+        message_id,
+        {
+          text: "Earlier",
+          chat_id: chat.id,
+          message_id,
+          thread_id: topic,
+          ...(reply_to_message_id && { reply_to_message_id }),
+        } as never,
+        0,
+        false,
+      );
+    const pending = [
+      (await start(10, 1, 2)).pending,
+      (await start(20, 2)).pending,
+      (await start(30, 1)).pending,
+    ];
+
+    // Replying to an earlier message in the chain stops only that chain,
+    // although every task shares the forum topic. Anyone can do this.
+    await handle(context(41, 2, "/stop", 1));
+    await pending[0];
+    deepStrictEqual(
+      [await status(10), await status(20), await status(30)],
+      ["canceled", "working", "working"],
+    );
+
+    await handle(context(42, 1, "/stop"));
+    await pending[2];
+    strictEqual(await status(30), "canceled");
+    await handle(context(43, 1, "/stop"));
+    await handle(context(44, 1, "/stop", 99));
+    strictEqual(await status(20), "working");
+
+    await handle(context(45, 1, "/stop", 20));
+    await pending[1];
+    strictEqual(await status(20), "canceled");
+    deepStrictEqual(sent, [
+      [10, "Canceled."],
+      [30, "Canceled."],
+      [43, "You have no running tasks."],
+      [44, "No running task in this thread."],
+      [20, "Canceled."],
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("big", "");
+    await database.destroy();
+  }
+});
+
+test("/stop follows DM topics and group reply chains", async () => {
+  const { setLlmDeploymentName } = await import("./llm-deployments.ts");
+  const { getTask } = await import("./tasks.ts");
+  const { stateComposer } = await import("./state.ts");
+  const { saveMessageForIndexing } = await import("./message-journal.ts");
+  const database = await initDatabase()();
+  const i18n = new I18n({ directory: "locales", defaultLocale: "en" });
+  const originalFetch = globalThis.fetch;
+  const dm = { id: 700, type: "private", first_name: "User 1" } as const;
+  const group = { id: -700, type: "supergroup", title: "Test" } as const;
+  type TestChat = typeof dm | typeof group;
+  const bot = {
+    id: 42,
+    is_bot: true,
+    username: "test_bot",
+    first_name: "Test",
+  } as Context["me"];
+  const sent: [number, number | undefined, string][] = [];
+  const api = new Api("test");
+  api.sendChatAction = async () => true;
+  api.editForumTopic = async () => true;
+  api.sendMessage = async (chatId, text, options) => {
+    sent.push([Number(chatId), options?.reply_parameters?.message_id, text]);
+    return {
+      message_id: 1000 + sent.length,
+      date: 0,
+      chat: chatId === dm.id ? dm : group,
+      text,
+    } as never;
+  };
+  const context = (
+    chat: TestChat,
+    id: number,
+    userId: number,
+    text: string,
+    { replyTo, topic }: { replyTo?: number; topic?: number } = {},
+  ) => {
+    const ctx = new GrammyContext(
+      {
+        update_id: id,
+        message: {
+          message_id: id,
+          date: 0,
+          chat,
+          text,
+          from: { id: userId, is_bot: false, first_name: `User ${userId}` },
+          ...(topic !== undefined && {
+            message_thread_id: topic,
+            is_topic_message: true,
+          }),
+          ...(text.startsWith("/") && {
+            entities: [
+              {
+                type: "bot_command",
+                offset: 0,
+                length: text.split(" ")[0].length,
+              },
+            ],
+          }),
+          ...(replyTo !== undefined && {
+            reply_to_message: {
+              message_id: replyTo,
+              date: 0,
+              chat,
+              text: "Earlier",
+              from: { id: 3, is_bot: false, first_name: "Other" },
+              ...(topic !== undefined && {
+                message_thread_id: topic,
+                is_topic_message: true,
+              }),
+            },
+          }),
+        },
+      } as never,
+      api,
+      bot,
+    ) as Context;
+    ctx.database = database;
+    ctx.t = ((key: string) => i18n.t("en", key)) as Context["t"];
+    ctx.telemetry = { event: () => {} } as Context["telemetry"];
+    return ctx;
+  };
+  const handle = (ctx: Context) =>
+    stateComposer.middleware()(ctx, async () => {
+      await chatComposer.middleware()(ctx, async () => {});
+    });
+  let started = Promise.withResolvers<void>();
+  globalThis.fetch = (async (url, init) => {
+    const request = new Request(url, init);
+    started.resolve();
+    return new Promise<Response>((_, reject) =>
+      request.signal.addEventListener(
+        "abort",
+        () => reject(request.signal.reason),
+        { once: true },
+      ),
+    );
+  }) as typeof fetch;
+  const status = async (chat: TestChat, message_id: number) =>
+    (await getTask(database, { chat_id: chat.id, message_id }))?.status;
+  const start = async (
+    chat: TestChat,
+    id: number,
+    userId: number,
+    options?: { replyTo?: number; topic?: number },
+  ) => {
+    started = Promise.withResolvers<void>();
+    const pending = handle(
+      context(chat, id, userId, "laylo answer slowly", options),
+    );
+    await started.promise;
+    // Wrapped so awaiting the start does not wait for the whole request.
+    return { pending };
+  };
+  try {
+    setLlmDeploymentName("big", "test-model");
+
+    // A DM without topics is one conversation: any replied message counts.
+    const dmTask = (await start(dm, 10, 1)).pending;
+    await handle(context(dm, 11, 1, "/stop", { replyTo: 5 }));
+    await dmTask;
+    strictEqual(await status(dm, 10), "canceled");
+
+    // DM topics are separate threads.
+    const dmTopics = [
+      (await start(dm, 20, 1, { topic: 7 })).pending,
+      (await start(dm, 30, 1, { topic: 8 })).pending,
+    ];
+    await handle(context(dm, 31, 1, "/stop", { replyTo: 25, topic: 8 }));
+    await dmTopics[1];
+    deepStrictEqual(
+      [await status(dm, 20), await status(dm, 30)],
+      ["working", "canceled"],
+    );
+    await handle(context(dm, 32, 1, "/stop", { replyTo: 20, topic: 7 }));
+    await dmTopics[0];
+    strictEqual(await status(dm, 20), "canceled");
+
+    // In a plain group, message 3 is a bot answer to message 2.
+    for (const [message_id, reply_to_message_id] of [
+      [2, undefined],
+      [3, 2],
+    ] as const)
+      await saveMessageForIndexing(
+        database,
+        group.id,
+        message_id,
+        {
+          text: "Earlier",
+          chat_id: group.id,
+          message_id,
+          ...(reply_to_message_id && { reply_to_message_id }),
+        } as never,
+        0,
+        false,
+      );
+    const groupTasks = [
+      (await start(group, 10, 1)).pending,
+      (await start(group, 20, 2, { replyTo: 3 })).pending,
+    ];
+    await handle(context(group, 21, 1, "/stop", { replyTo: 2 }));
+    await groupTasks[1];
+    deepStrictEqual(
+      [await status(group, 10), await status(group, 20)],
+      ["working", "canceled"],
+    );
+    await handle(context(group, 22, 2, "/stop"));
+    await handle(context(group, 23, 2, "/stop", { replyTo: 4 }));
+    strictEqual(await status(group, 10), "working");
+    await handle(context(group, 24, 2, "/stop", { replyTo: 10 }));
+    await groupTasks[0];
+    strictEqual(await status(group, 10), "canceled");
+
+    deepStrictEqual(sent, [
+      [dm.id, 10, "Canceled."],
+      [dm.id, 30, "Canceled."],
+      [dm.id, 20, "Canceled."],
+      [group.id, 20, "Canceled."],
+      [group.id, 22, "You have no running tasks."],
+      [group.id, 23, "No running task in this thread."],
+      [group.id, 10, "Canceled."],
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("big", "");
+    await database.destroy();
+  }
+});

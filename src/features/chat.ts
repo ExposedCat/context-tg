@@ -98,6 +98,7 @@ import { type MessageMetadata, rememberTelegramMessage } from "./messages.ts";
 import { PROACTIVE_TRIGGER_CHANCE } from "./proactive.ts";
 import {
   AGENT_STOP_REASON,
+  cancelTask,
   completeTask,
   createTask,
   createTaskAbortController,
@@ -2221,16 +2222,26 @@ type HandleChatRequestOptions = {
   routeModel?: boolean;
   forwardBatch?: SmartForward[];
   linkedBotPost?: boolean;
+  /** Set for responses the bot starts on its own, which /stop leaves alone. */
+  proactive?: boolean;
   onUnhandledError?: () => Promise<void>;
 };
 
 type ActiveChatRequest = {
   message: TextMessage;
+  /** The request message plus the album or forwarded posts it answers. */
+  triggerMessageIds: Set<number>;
   topicId?: number;
   privateTopic: boolean;
+  proactive: boolean;
   steering: LlmSteering;
   signal: AbortSignal;
+  /** User messages steered into this request. */
   messageIds: Set<number>;
+  /** The stored conversation message this request continues, if any. */
+  continuedMessageId?: number;
+  /** Bot messages posted while this request is still running. */
+  deliveredMessageIds: Set<number>;
 };
 
 const activeChatRequests = new WeakMap<Database, Set<ActiveChatRequest>>();
@@ -2531,13 +2542,23 @@ async function handleChatRequest(
   const steering = new LlmSteering();
   const activeRequest: ActiveChatRequest = {
     message,
+    triggerMessageIds: new Set([
+      message.message_id,
+      ...(options.imageMessages ?? []).flatMap(({ message_id }) =>
+        message_id === undefined ? [] : [message_id],
+      ),
+      ...(options.forwardBatch ?? []).map((item) => item.message.message_id),
+    ]),
     topicId: getMessageTopicId(message, reply),
     privateTopic:
       ctx.chat.type === "private" &&
       getMessageTopicId(message, reply) !== undefined,
+    proactive: options.proactive === true,
     steering,
     signal: taskAbortController.signal,
     messageIds: new Set(),
+    continuedMessageId: thread?.message_id,
+    deliveredMessageIds: new Set(),
   };
   let activeRequests = activeChatRequests.get(ctx.database);
   if (!activeRequests) {
@@ -2629,7 +2650,7 @@ async function handleChatRequest(
           return count;
         },
         send: async (segments) => {
-          await sendAndLinkThread(
+          const sent = await sendAndLinkThread(
             ctx.database,
             {
               chat_id: chatId,
@@ -2650,6 +2671,7 @@ async function handleChatRequest(
                 taskAbortController.signal as unknown as TelegramAbortSignal,
               ),
           );
+          activeRequest.deliveredMessageIds.add(sent.message_id);
         },
         onError: (error) =>
           logError("Failed to send progress update", { error }),
@@ -3371,6 +3393,7 @@ async function sendProactiveAgentResponse(
 
   await handleChatRequest(ctx, textMessage, PROACTIVE_TASK_TEXT, {
     silentQuota: true,
+    proactive: true,
     requestMessages: buildProactiveRequestMessages(messages),
     taskText: PROACTIVE_TASK_TEXT,
     threadId,
@@ -3423,6 +3446,131 @@ export async function replyWithResumeTask(
   await handleChatRequest(ctx, message, getResumePrompt(task.task_text), {
     thread,
     taskText: `Resume: ${task.task_text}`,
+  });
+}
+
+const STOP_REPLY_CHAIN_LIMIT = 200;
+
+function isOwnStopMessage(request: ActiveChatRequest, messageId: number) {
+  return (
+    request.triggerMessageIds.has(messageId) ||
+    request.messageIds.has(messageId) ||
+    request.deliveredMessageIds.has(messageId)
+  );
+}
+
+/** Whether the request continues a reply chain that passes through a message. */
+async function continuesReplyChain(
+  database: Database,
+  request: ActiveChatRequest,
+  messageId: number,
+): Promise<boolean> {
+  const chatId = request.message.chat?.id;
+  if (chatId === undefined) return false;
+  const reply = getActualReply(request.message);
+  const topic = getMessageTopicId(request.message, reply);
+  for (const start of new Set([
+    reply?.message_id,
+    request.continuedMessageId,
+  ])) {
+    let current = start;
+    // Stored reply IDs only point backwards, which also rules out cycles.
+    for (
+      let step = 0;
+      current !== undefined && step < STOP_REPLY_CHAIN_LIMIT;
+      step++
+    ) {
+      if (current === messageId) return true;
+      if (current < messageId) break;
+      const parent = await getRememberedMessage(
+        database,
+        chatId,
+        current,
+      ).catch((error: unknown) => {
+        logError("Could not read the remembered reply chain", {
+          chatId,
+          messageId: current,
+          error,
+        });
+        return undefined;
+      });
+      if (!parent || parent.thread_id !== topic) break;
+      const next: number | undefined = parent.reply_to_message_id;
+      current = next !== undefined && next < current ? next : undefined;
+    }
+  }
+  return false;
+}
+
+async function getStopThreadTargets(
+  ctx: Context,
+  stopMessage: TextMessage,
+  reply: TextMessage,
+  active: ActiveChatRequest[],
+): Promise<ActiveChatRequest[]> {
+  // Private chats carry history without replies, so the topic is the thread.
+  const privateTopic =
+    ctx.chat?.type === "private"
+      ? getMessageTopicId(stopMessage, reply)
+      : undefined;
+  const targets = [];
+  for (const request of active) {
+    if (
+      isOwnStopMessage(request, reply.message_id) ||
+      (ctx.chat?.type === "private"
+        ? request.topicId === privateTopic
+        : // Group conversations continue through replies; a forum topic
+          // holds many of them.
+          await continuesReplyChain(ctx.database, request, reply.message_id))
+    )
+      targets.push(request);
+  }
+  return targets;
+}
+
+/**
+ * Stops the sender's most recent running task, or every running task in the
+ * thread of the replied message.
+ */
+export async function replyWithStopTask(ctx: Context): Promise<void> {
+  const message = ctx.message as TextMessage | undefined;
+  if (!ctx.chat || !message) return;
+  const chatId = ctx.chat.id;
+  const active = [...(activeChatRequests.get(ctx.database) ?? [])].filter(
+    (request) => !request.signal.aborted && request.message.chat?.id === chatId,
+  );
+  const reply = getActualReply(message);
+  let targets: ActiveChatRequest[];
+  if (reply) {
+    targets = await getStopThreadTargets(ctx, message, reply, active);
+  } else {
+    const author = getMessageSenderId(message);
+    const latest = active.findLast(
+      (request) =>
+        !request.proactive &&
+        author !== undefined &&
+        author === getMessageSenderId(request.message) &&
+        Boolean(message.sender_chat) === Boolean(request.message.sender_chat),
+    );
+    targets = latest ? [latest] : [];
+  }
+
+  let stopped = 0;
+  for (const request of targets) {
+    const result = await cancelTask(ctx.database, {
+      chat_id: chatId,
+      message_id: request.message.message_id,
+    });
+    if (result === "canceled") stopped++;
+  }
+  // Each stopped task answers with its own cancellation and resume command.
+  if (stopped > 0) return;
+
+  await ctx.reply(ctx.t(reply ? "stop-no-thread-task" : "stop-no-task"), {
+    reply_parameters: {
+      message_id: message.message_id,
+      allow_sending_without_reply: true,
+    },
   });
 }
 

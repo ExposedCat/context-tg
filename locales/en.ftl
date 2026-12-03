@@ -5,6 +5,7 @@ command-banish-description = Disable automatic replies in this topic or chat
 command-calendar-description = Connect a Google calendar to this chat
 command-packs-description = List emoji packs
 command-tasks-description = Show recent tasks
+command-stop-description = Stop your last task, or reply to stop a thread
 command-schedule-description = Show upcoming messages
 command-usage-description = Show usage limits
 
@@ -125,8 +126,12 @@ help-message =
     /banish proactive responses in this thread
 
     See recent /tasks
+    /stop your last task, or reply to a message to stop its thread
     See /schedule'd messages
     See your /usage and limits
 
     Configure chat /calendar
     Configure /emoji
+
+stop-no-task = You have no running tasks.
+stop-no-thread-task = No running task in this thread.

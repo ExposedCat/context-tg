@@ -243,7 +243,7 @@ test("rich configure navigation, persistence and authorization", async () => {
     strictEqual(help?.method, "sendMessage");
     strictEqual(
       help?.payload.text,
-      "See /settings\n/banish proactive responses in this thread\n\nSee recent /tasks\nSee /schedule'd messages\nSee your /usage and limits\n\nConfigure chat /calendar\nConfigure /emoji",
+      "See /settings\n/banish proactive responses in this thread\n\nSee recent /tasks\n/stop your last task, or reply to a message to stop its thread\nSee /schedule'd messages\nSee your /usage and limits\n\nConfigure chat /calendar\nConfigure /emoji",
     );
     deepStrictEqual(help?.payload.ephemeral_message_parameters, {
       receiver_user_id: 3,

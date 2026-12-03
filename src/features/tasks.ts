@@ -207,16 +207,19 @@ export async function cancelTask(
   taskKey: TaskKey,
 ): Promise<CancelTaskResult> {
   const task = await getTask(database, taskKey);
+  const controller = activeTaskControllers.get(getTaskKey(taskKey));
 
   if (!task) {
-    return "not_found";
+    // A task that just started may not have its row yet.
+    if (!controller || controller.signal.aborted) return "not_found";
+    controller.abort(new DOMException("Task canceled", "AbortError"));
+    return "canceled";
   }
 
   if (task.status !== "working") {
     return "not_working";
   }
 
-  const controller = activeTaskControllers.get(getTaskKey(taskKey));
   controller?.abort(new DOMException("Task canceled", "AbortError"));
   await completeTask(database, taskKey, "canceled");
 
