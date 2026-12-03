@@ -272,7 +272,7 @@ async function sendPeriodicTroll(
       mode,
       replyMessageId,
     },
-    { telemetry },
+    { database: ctx.database, telemetry },
   );
   if (
     !valid ||

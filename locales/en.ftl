@@ -99,6 +99,7 @@ configure-models = Models
 configure-trolling = Trolling
 configure-proactive = Proactive replies
 configure-effort = Effort
+configure-global-scope = Applies to all chats.
 configure-remove = Remove
 configure-no-emoji = No emoji packs.
 configure-kind = Kind

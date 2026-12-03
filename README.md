@@ -164,6 +164,11 @@ visible only to the person who opens them. The menu shows only controls they may
 chat admins retain Emoji, Trolling and Proactive controls, while Models, Debug
 and Effort remain restricted to the bot admin.
 
+Model deployments set by `/model` and reasoning effort set under **Effort**
+apply across groups and DMs, including guest chats. Set effort per supported
+model or use **Configure all** to assign one value to every supported model.
+Existing per-chat effort settings are ignored.
+
 **Finance MCP** is a personal toggle, off by default. It is saved by Telegram
 user ID in SQLite and applies across chats. When enabled, requests from that
 user discover Eyri's MCP reports and expose them to the model as `finance_*`
@@ -900,14 +905,15 @@ Each chat can select one of three modes using the existing buttons under
 Automatic trolling triggers at every configured message interval, without a
 random chance. It first generates a candidate, then makes a separate stateless
 Responses API call to the model configured with `/model judge MODEL_NAME`,
-with reasoning effort `high` and strict structured output `{ valid: boolean }`. The validator receives recent messages,
+with the global reasoning effort for the judge (`high` by default) and strict
+structured output `{ valid: boolean }`. The validator receives recent messages,
 the exact candidate, and the selected mode. It rejects generic,
 off-topic, or inappropriate replies; a `false` verdict means nothing is sent
 and no replacement is generated. A validation failure or invalid response also
 prevents sending and is reported through the automatic-response error log.
 
 The validator uses the shared Azure OpenAI connection settings. Each configured
-endpoint must support the judge deployment, reasoning effort `high`, and Responses
+endpoint must support the judge deployment, its configured effort, and Responses
 structured outputs. Configure the judge before enabling automatic trolling; an
 unset judge prevents sending. No alternative model or JSON-mode fallback is used.
 Candidate text costs token credits even if the validator rejects it; the hidden verdict has no separate request charge. The

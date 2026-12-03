@@ -8,8 +8,7 @@ import {
 
 type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 export type ReasoningSetting = ReasoningEffort | null;
-type ChatLlmSettingKey = "reasoning" | "debug";
-type StoredChatLlmSettingKey = ChatLlmSettingKey | "progress" | "router";
+type StoredChatLlmSettingKey = "debug" | "progress" | "router";
 export type LlmSettingsDeployment = LlmDeploymentId | "all";
 export type LlmSettingsTable = {
   key: string;
@@ -24,13 +23,10 @@ export type ChatLlmSettingsTable = {
 
 type LlmSettingsDatabase = Database;
 type LlmModelSettingKey = `model:${LlmDeploymentId}`;
-type LlmDeploymentSettingKey = `reasoning:${LlmDeploymentId}`;
-type LlmSettingKey =
-  | ChatLlmSettingKey
-  | LlmDeploymentSettingKey
-  | LlmModelSettingKey;
+type ReasoningSettingKey = "reasoning" | `reasoning:${LlmDeploymentId}`;
+type LlmSettingKey = ReasoningSettingKey | LlmModelSettingKey;
 
-let reasoningEffort: ReasoningSetting = null;
+const loadedReasoningSettings = new Map<string, ReasoningSetting>();
 const OBSOLETE_WEB_SEARCH_SETTING_KEYS = [
   "websearch",
   ...LLM_DEPLOYMENT_OPTIONS.map((deployment) => `websearch:${deployment.id}`),
@@ -71,16 +67,18 @@ function parseDebugModeSetting(value: string): boolean | undefined {
 export function isLlmSettingsDeployment(
   value: string,
 ): value is LlmSettingsDeployment {
-  return value === "all" || isLlmDeploymentId(value);
+  return (
+    value === "all" ||
+    LLM_DEPLOYMENT_OPTIONS.some(
+      (model) => model.id === value && model.withReasoning,
+    )
+  );
 }
 
-export function getReasoningEffort(): ReasoningSetting {
-  return reasoningEffort;
-}
-
-function setReasoningEffort(effort: ReasoningSetting): ReasoningSetting {
-  reasoningEffort = effort;
-  return reasoningEffort;
+export function getReasoningEffort(
+  deployment: LlmSettingsDeployment,
+): ReasoningSetting {
+  return resolveReasoningEffort(loadedReasoningSettings, deployment);
 }
 
 export async function persistLlmDeploymentName(
@@ -123,12 +121,12 @@ export async function migrateLlmSettings(database: LlmSettingsDatabase) {
     .deleteFrom("chat_llm_settings")
     .where("key", "=", "websearch")
     .execute();
-  await normalizeAllReasoningSettings(database);
 }
 
 export async function loadLlmSettings(database: LlmSettingsDatabase) {
   const rows = await database.selectFrom("llm_settings").selectAll().execute();
 
+  loadedReasoningSettings.clear();
   for (const row of rows) {
     loadLlmSetting(row.key, row.value);
   }
@@ -146,92 +144,59 @@ async function persistLlmSetting(
     .execute();
 }
 
-function getGlobalLlmSettingKey(
-  key: ChatLlmSettingKey,
+function getReasoningSettingKey(
   deployment: LlmSettingsDeployment,
-): ChatLlmSettingKey | LlmDeploymentSettingKey {
-  if (deployment === "all") {
-    return key;
-  }
-
-  if (key !== "reasoning") {
-    throw new Error(`Setting "${key}" is not deployment-scoped.`);
-  }
-
-  return `${key}:${deployment}`;
+): ReasoningSettingKey {
+  return deployment === "all" ? "reasoning" : `reasoning:${deployment}`;
 }
 
-function getGlobalLlmDeploymentSettingKeys(
-  key: "reasoning",
-): LlmDeploymentSettingKey[] {
-  return LLM_DEPLOYMENT_OPTIONS.map(
-    (deployment) => `${key}:${deployment.id}` as LlmDeploymentSettingKey,
-  );
+function resolveReasoningEffort(
+  settings: ReadonlyMap<string, ReasoningSetting>,
+  deployment: LlmSettingsDeployment,
+): ReasoningSetting {
+  const specific = settings.get(getReasoningSettingKey(deployment));
+  if (specific !== undefined) return specific;
+  const fallback = settings.get("reasoning");
+  if (fallback !== undefined) return fallback;
+  return deployment === "judge" ? "high" : null;
 }
 
-async function normalizeAllReasoningSettings(database: LlmSettingsDatabase) {
-  const globalAllReasoning = await database
-    .selectFrom("llm_settings")
-    .select("key")
-    .where("key", "=", "reasoning")
-    .executeTakeFirst();
-
-  if (globalAllReasoning) {
-    await database
-      .deleteFrom("llm_settings")
-      .where("key", "in", getGlobalLlmDeploymentSettingKeys("reasoning"))
-      .execute();
-  }
-
-  const chatAllReasoningRows = await database
-    .selectFrom("chat_llm_settings")
-    .select("chat_id")
-    .where("key", "=", "reasoning")
-    .where("deployment", "=", "all")
-    .execute();
-  const chatIds = [...new Set(chatAllReasoningRows.map((row) => row.chat_id))];
-
-  if (chatIds.length === 0) {
-    return;
-  }
-
-  await database
-    .deleteFrom("chat_llm_settings")
-    .where("chat_id", "in", chatIds)
-    .where("key", "=", "reasoning")
-    .where("deployment", "!=", "all")
-    .execute();
-}
-
-async function getDirectGlobalLlmSetting(
+export async function getGlobalReasoningEffort(
   database: LlmSettingsDatabase,
   deployment: LlmSettingsDeployment,
-  key: ChatLlmSettingKey,
-): Promise<string | null | undefined> {
-  const row = await database
+): Promise<ReasoningSetting> {
+  const key = getReasoningSettingKey(deployment);
+  const rows = await database
     .selectFrom("llm_settings")
-    .select("value")
-    .where("key", "=", getGlobalLlmSettingKey(key, deployment))
-    .executeTakeFirst();
-
-  return row ? row.value : undefined;
+    .selectAll()
+    .where("key", "in", key === "reasoning" ? [key] : [key, "reasoning"])
+    .execute();
+  const settings = new Map<string, ReasoningSetting>();
+  for (const row of rows) {
+    loadReasoningSetting(settings, row.key, row.value);
+  }
+  return resolveReasoningEffort(settings, deployment);
 }
 
-async function getResolvedGlobalLlmSetting(
+export async function persistGlobalReasoningEffort(
   database: LlmSettingsDatabase,
   deployment: LlmSettingsDeployment,
-  key: ChatLlmSettingKey,
-): Promise<string | null | undefined> {
+  effort: ReasoningSetting,
+): Promise<void> {
+  const key = getReasoningSettingKey(deployment);
   if (deployment === "all") {
-    return await getDirectGlobalLlmSetting(database, deployment, key);
+    await database.transaction().execute(async (transaction) => {
+      await transaction
+        .deleteFrom("llm_settings")
+        .where("key", "like", "reasoning:%")
+        .execute();
+      await persistLlmSetting(transaction, key, effort);
+    });
+    loadedReasoningSettings.clear();
+  } else {
+    await persistLlmSetting(database, key, effort);
   }
-
-  const [deploymentValue, allValue] = await Promise.all([
-    getDirectGlobalLlmSetting(database, deployment, key),
-    getDirectGlobalLlmSetting(database, "all", key),
-  ]);
-
-  return deploymentValue !== undefined ? deploymentValue : allValue;
+  loadedReasoningSettings.set(key, effort);
 }
 
 async function getDirectChatLlmSetting(
@@ -249,24 +214,6 @@ async function getDirectChatLlmSetting(
     .executeTakeFirst();
 
   return row ? row.value : undefined;
-}
-
-async function getResolvedChatLlmSetting(
-  database: LlmSettingsDatabase,
-  chatId: number,
-  deployment: LlmSettingsDeployment,
-  key: ChatLlmSettingKey,
-): Promise<string | null | undefined> {
-  if (deployment === "all") {
-    return await getDirectChatLlmSetting(database, chatId, deployment, key);
-  }
-
-  const [deploymentValue, allValue] = await Promise.all([
-    getDirectChatLlmSetting(database, chatId, deployment, key),
-    getDirectChatLlmSetting(database, chatId, "all", key),
-  ]);
-
-  return deploymentValue !== undefined ? deploymentValue : allValue;
 }
 
 async function persistChatLlmSetting(
@@ -304,41 +251,12 @@ async function persistChatLlmSetting(
   });
 }
 
-function parseStoredReasoningSetting(
-  value: string | null,
-): ReasoningSetting | undefined {
-  if (value === null) {
-    return null;
-  }
-
-  return isReasoningEffort(value) ? value : undefined;
-}
-
 function formatStoredDebugMode(enabled: boolean): string {
   return enabled ? "on" : "off";
 }
 
 function parseStoredDebugMode(value: string | null): boolean | undefined {
   return value === null ? undefined : parseDebugModeSetting(value);
-}
-
-export async function getChatReasoningEffort(
-  database: LlmSettingsDatabase,
-  chatId: number,
-  deployment: LlmSettingsDeployment,
-): Promise<ReasoningSetting> {
-  const stored = await getResolvedChatLlmSetting(
-    database,
-    chatId,
-    deployment,
-    "reasoning",
-  );
-  const setting =
-    stored === undefined ? undefined : parseStoredReasoningSetting(stored);
-
-  return setting === undefined
-    ? await getGlobalReasoningEffort(database, deployment)
-    : setting;
 }
 
 export async function getChatProgressEnabled(
@@ -392,7 +310,7 @@ export async function getChatDebugMode(
   database: LlmSettingsDatabase,
   chatId: number,
 ): Promise<boolean> {
-  const stored = await getResolvedChatLlmSetting(
+  const stored = await getDirectChatLlmSetting(
     database,
     chatId,
     "all",
@@ -404,45 +322,15 @@ export async function getChatDebugMode(
   return setting === undefined ? await getGlobalDebugMode(database) : setting;
 }
 
-async function getGlobalReasoningEffort(
-  database: LlmSettingsDatabase,
-  deployment: LlmSettingsDeployment,
-): Promise<ReasoningSetting> {
-  const stored = await getResolvedGlobalLlmSetting(
-    database,
-    deployment,
-    "reasoning",
-  );
-  const setting =
-    stored === undefined ? undefined : parseStoredReasoningSetting(stored);
-
-  return setting === undefined ? getReasoningEffort() : setting;
-}
-
 async function getGlobalDebugMode(
   database: LlmSettingsDatabase,
 ): Promise<boolean> {
-  const stored = await getDirectGlobalLlmSetting(database, "all", "debug");
-  const setting =
-    stored === undefined ? undefined : parseStoredDebugMode(stored);
-
-  return setting ?? false;
-}
-
-export async function persistChatReasoningEffort(
-  database: LlmSettingsDatabase,
-  chatId: number,
-  deployment: LlmSettingsDeployment,
-  effort: ReasoningSetting,
-): Promise<ReasoningSetting> {
-  await persistChatLlmSetting(
-    database,
-    chatId,
-    deployment,
-    "reasoning",
-    effort,
-  );
-  return effort;
+  const row = await database
+    .selectFrom("llm_settings")
+    .select("value")
+    .where("key", "=", "debug")
+    .executeTakeFirst();
+  return row ? (parseStoredDebugMode(row.value) ?? false) : false;
 }
 
 export async function persistChatDebugMode(
@@ -468,16 +356,18 @@ function loadLlmSetting(key: string, value: string | null) {
     return;
   }
 
-  switch (key) {
-    case "reasoning":
-      loadReasoningSetting(value);
-      break;
+  if (key === "reasoning" || key.startsWith("reasoning:")) {
+    loadReasoningSetting(loadedReasoningSettings, key, value);
   }
 }
 
-function loadReasoningSetting(value: string | null) {
+function loadReasoningSetting(
+  settings: Map<string, ReasoningSetting>,
+  key: string,
+  value: string | null,
+) {
   if (value === null || isReasoningEffort(value)) {
-    setReasoningEffort(value);
+    settings.set(key, value);
   }
 }
 

@@ -11,15 +11,15 @@ import { LLM_DEPLOYMENT_OPTIONS } from "./llm-deployments.ts";
 import {
   getChatDebugMode,
   getChatProgressEnabled,
-  getChatReasoningEffort,
   getChatRouterEnabled,
+  getGlobalReasoningEffort,
   isLlmSettingsDeployment,
   type LlmSettingsDeployment,
   parseReasoningSetting,
   persistChatDebugMode,
   persistChatProgressEnabled,
-  persistChatReasoningEffort,
   persistChatRouterEnabled,
+  persistGlobalReasoningEffort,
 } from "./llm-models.ts";
 import {
   getMessageIntervalSettings,
@@ -137,37 +137,34 @@ async function buildRichConfigureMessage(
       html += `<p>${t("configure-trolling-mode")}</p><tg-button-row>${TROLLING_MODES.map((value) => button(ctx.t(`trolling-mode-${value}`), `trolling-mode:${value}`, mode === value ? "primary" : undefined)).join("")}</tg-button-row>`;
     }
   } else {
-    const rows = await Promise.all(
-      LLM_DEPLOYMENT_OPTIONS.filter((model) => model.id !== "router").map(
+    const models = await Promise.all(
+      LLM_DEPLOYMENT_OPTIONS.filter((model) => model.withReasoning).map(
         async (model) => {
-          const effort = await getChatReasoningEffort(
-            ctx.database,
-            chatId,
-            model.id,
-          );
-          const active = selected === "all" || selected === model.id;
-          const cell = (value: string) =>
-            `<td>${active ? `<mark>${escapeHtml(value)}</mark>` : escapeHtml(value)}</td>`;
-          return `<tr>${cell(model.id)}${cell(ctx.t(`settings-value-${effort ?? "null"}`))}<td>${configure(`effort:${model.id}`, active)}</td></tr>`;
+          const effort = await getGlobalReasoningEffort(ctx.database, model.id);
+          return { id: model.id, effort };
         },
       ),
     );
+    const rows = models.map(({ id, effort }) => {
+      const active = selected === "all" || selected === id;
+      const cell = (value: string) =>
+        `<td>${active ? `<mark>${escapeHtml(value)}</mark>` : escapeHtml(value)}</td>`;
+      return `<tr>${cell(id)}${cell(ctx.t(`settings-value-${effort ?? "null"}`))}<td>${configure(`effort:${id}`, active)}</td></tr>`;
+    });
     html = `<table><tr><th>${t("configure-kind")}</th><th>${t("configure-effort")}</th><th>${t("configure-button")}</th></tr>${rows.join("")}</table><p>${button(ctx.t("configure-all"), "effort:all", selected === "all" ? "primary" : undefined)}</p>`;
     if (selected) {
-      const values = await Promise.all(
-        LLM_DEPLOYMENT_OPTIONS.map((model) =>
-          getChatReasoningEffort(ctx.database, chatId, model.id),
-        ),
-      );
+      const firstEffort = models[0]?.effort;
       const current =
         selected === "all"
-          ? values.every((value) => value === values[0])
-            ? values[0]
+          ? models.every(({ effort }) => effort === firstEffort)
+            ? firstEffort
             : undefined
-          : await getChatReasoningEffort(ctx.database, ctx.chat.id, selected);
+          : models.find(({ id }) => id === selected)?.effort;
       html += `<tg-button-row>${EFFORTS.map((effort) => button(ctx.t(`settings-value-${effort}`), `set:${selected}:${effort}`, effort === current ? "primary" : undefined)).join("")}</tg-button-row>`;
     }
   }
+  if (page === "models" || page === "effort")
+    html = `<p>${t("configure-global-scope")}</p>${html}`;
   if (page !== "menu")
     html += `<p>${button(ctx.t("configure-back"), "menu")}</p>`;
   return { html, skip_entity_detection: true };
@@ -321,7 +318,7 @@ configureComposer.callbackQuery(/^cfg:/, async (ctx) => {
   ) {
     const effort = parseReasoningSetting(value);
     if (effort === undefined) return await invalid();
-    await persistChatReasoningEffort(ctx.database, ctx.chat.id, target, effort);
+    await persistGlobalReasoningEffort(ctx.database, target, effort);
     page = "effort";
     selected = target;
   } else if (["menu", "emoji", "models"].includes(action) && !target) {

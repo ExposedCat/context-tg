@@ -331,6 +331,45 @@ test("large instructions and replayed thread context are not rejected by an appl
   }
 });
 
+test("model requests use global effort across chats with legacy overrides", async () => {
+  setLlmDeploymentName("big", "budget-test");
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const requests: unknown[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)).reasoning);
+    return Response.json(
+      budgetTestAnswer(`resp_global_effort_${requests.length}`),
+    );
+  }) as typeof fetch;
+  try {
+    await database
+      .insertInto("llm_settings")
+      .values({ key: "reasoning", value: "medium" })
+      .execute();
+    await database
+      .insertInto("chat_llm_settings")
+      .values({
+        chat_id: -100,
+        deployment: "big",
+        key: "reasoning",
+        value: "high",
+      })
+      .execute();
+
+    for (const chatId of [-100, 200]) {
+      await requestLlm("Hi", [], undefined, {
+        database,
+        context: { chatId, messageId: 1 },
+      });
+    }
+    deepStrictEqual(requests, [{ effort: "medium" }, { effort: "medium" }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await database.destroy();
+  }
+});
+
 test("provider input and reasoning usage do not impose an application generation cap", async () => {
   setLlmDeploymentName("big", "budget-test");
   const originalFetch = globalThis.fetch;
@@ -3380,8 +3419,9 @@ test("trolling validation requires a configured judge before making a request", 
   }
 });
 
-test("trolling validation uses the configured judge with high reasoning and strict boolean structured output", async () => {
+test("trolling validation uses global judge effort and strict boolean structured output", async () => {
   const { requestTrollingValidation } = await import("./llm.ts");
+  const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
   const input = {
     messages: ["<message>context</message>"],
@@ -3389,12 +3429,13 @@ test("trolling validation uses the configured judge with high reasoning and stri
     mode: "clean" as const,
   };
   let requests = 0;
+  let expectedEffort = "high";
   let output = '{"valid":true}';
   globalThis.fetch = (async (_input, init) => {
     requests++;
     const body = JSON.parse(String(init?.body));
     strictEqual(body.model, "test-judge");
-    deepStrictEqual(body.reasoning, { effort: "high" });
+    deepStrictEqual(body.reasoning, { effort: expectedEffort });
     strictEqual(body.store, false);
     strictEqual(body.previous_response_id, undefined);
     strictEqual(body.tools, undefined);
@@ -3431,9 +3472,18 @@ test("trolling validation uses the configured judge with high reasoning and stri
     );
   }) as typeof fetch;
   try {
-    deepStrictEqual(await requestTrollingValidation(input), { valid: true });
+    deepStrictEqual(await requestTrollingValidation(input, { database }), {
+      valid: true,
+    });
+    await database
+      .insertInto("llm_settings")
+      .values({ key: "reasoning", value: "medium" })
+      .execute();
+    expectedEffort = "medium";
     output = '{"valid":false}';
-    deepStrictEqual(await requestTrollingValidation(input), { valid: false });
+    deepStrictEqual(await requestTrollingValidation(input, { database }), {
+      valid: false,
+    });
     for (const invalid of [
       '{"valid":"false"}',
       '{"valid":true,"extra":1}',
@@ -3444,13 +3494,14 @@ test("trolling validation uses the configured judge with high reasoning and stri
     ]) {
       output = invalid;
       await assertRejects(
-        () => requestTrollingValidation(input),
+        () => requestTrollingValidation(input, { database }),
         /Trolling validation/,
       );
     }
     strictEqual(requests, 8);
   } finally {
     globalThis.fetch = originalFetch;
+    await database.destroy();
   }
 });
 

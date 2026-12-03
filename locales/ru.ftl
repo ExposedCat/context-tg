@@ -101,6 +101,7 @@ configure-models = Модели
 configure-trolling = Троллинг
 configure-proactive = Проактивные ответы
 configure-effort = Усилие
+configure-global-scope = Применяется ко всем чатам.
 configure-remove = Удалить
 configure-no-emoji = Нет наборов эмодзи.
 configure-kind = Тип

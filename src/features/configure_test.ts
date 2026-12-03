@@ -22,10 +22,13 @@ for (const [key, value] of Object.entries({
 const { configureComposer } = await import("./configure.ts");
 const { initDatabase } = await import("./database.ts");
 const {
-  getChatReasoningEffort,
   getChatDebugMode,
   getChatProgressEnabled,
   getChatRouterEnabled,
+  getGlobalReasoningEffort,
+  getReasoningEffort,
+  loadLlmSettings,
+  migrateLlmSettings,
 } = await import("./llm-models.ts");
 const { getMessageIntervalSettings, setMessageInterval } = await import(
   "./message-intervals.ts"
@@ -101,7 +104,12 @@ test("rich configure navigation, persistence and authorization", async () => {
     const chat = { id: -100, type: "supergroup" as const, title: "test" };
     const from = (id: number) => ({ id, is_bot: false, first_name: "user" });
     let updateId = 0;
-    const click = async (data: string, user = 1, ephemeral = true) => {
+    const click = async (
+      data: string,
+      user = 1,
+      ephemeral = true,
+      currentChat = chat,
+    ) => {
       calls.length = 0;
       await bot.handleUpdate({
         update_id: ++updateId,
@@ -113,7 +121,7 @@ test("rich configure navigation, persistence and authorization", async () => {
           message: {
             message_id: ephemeral ? 0 : 42,
             date: 1,
-            chat,
+            chat: currentChat,
             text: "settings",
             ...(ephemeral
               ? { ephemeral_message_id: 42, receiver_user: from(user) }
@@ -125,7 +133,7 @@ test("rich configure navigation, persistence and authorization", async () => {
         (call) => call.method === "editEphemeralMessageText",
       );
       if (edit) {
-        strictEqual(edit.payload.chat_id, chat.id);
+        strictEqual(edit.payload.chat_id, currentChat.id);
         strictEqual(edit.payload.receiver_user_id, user);
         strictEqual(edit.payload.ephemeral_message_id, 42);
       }
@@ -344,6 +352,7 @@ test("rich configure navigation, persistence and authorization", async () => {
       match(html(), /data="cfg:menu">Back/);
     }
     await click("cfg:models");
+    match(html(), /Applies to all chats/);
     match(html(), /<td>router<\/td>/);
     match(html(), /<td>Fallback<\/td>/);
     match(html(), /<td>Image Small<\/td>/);
@@ -407,25 +416,19 @@ test("rich configure navigation, persistence and authorization", async () => {
       83,
     );
     await click("cfg:effort:big");
+    match(html(), /Applies to all chats/);
     match(html(), /<mark>big<\/mark>/);
     ok(html().indexOf("<tg-button-row>") > html().indexOf("</table>"));
     match(html(), />X High<\/tg-button>/);
     await click("cfg:set:big:high");
-    strictEqual(await getChatReasoningEffort(database, chat.id, "big"), "high");
+    strictEqual(await getGlobalReasoningEffort(database, "big"), "high");
     await click("cfg:set:all:low");
-    for (const kind of [
-      "small",
-      "big",
-      "openminded",
-      "judge",
-      "image",
-      "image_small",
-      "image_big",
-    ] as const) {
-      strictEqual(await getChatReasoningEffort(database, chat.id, kind), "low");
+    match(html(), /style="primary" data="cfg:set:all:low"/);
+    for (const kind of ["small", "big", "openminded", "judge"] as const) {
+      strictEqual(await getGlobalReasoningEffort(database, kind), "low");
     }
     await click("cfg:set:big:high", 2);
-    strictEqual(await getChatReasoningEffort(database, chat.id, "big"), "low");
+    strictEqual(await getGlobalReasoningEffort(database, "big"), "low");
     ok(
       calls.some(
         (call) =>
@@ -435,6 +438,15 @@ test("rich configure navigation, persistence and authorization", async () => {
     await click("cfg:menu", 2);
     ok(!html().includes('data="cfg:models"'));
     ok(!html().includes('data="cfg:effort"'));
+    await click("cfg:effort:big", 1, true, { ...chat, id: -200 });
+    match(html(), /style="primary" data="cfg:set:big:low"/);
+    await click("cfg:set:big:medium", 1, true, { ...chat, id: -200 });
+    await migrateLlmSettings(database);
+    await loadLlmSettings(database);
+    await click("cfg:effort:big");
+    match(html(), /style="primary" data="cfg:set:big:medium"/);
+    strictEqual(getReasoningEffort("big"), "medium");
+    strictEqual(getReasoningEffort("small"), "low");
     const name = "a".repeat(128);
     await database
       .insertInto("emoji_packs")
