@@ -1,6 +1,8 @@
 import { sql } from "kysely";
 import type { Database } from "./database.ts";
+import { APP_ENV } from "./env.ts";
 import type { MessageMetadata, MessageThreadScope } from "./messages.ts";
+import { getArchiveMessage } from "./opensearch-messages.ts";
 
 export type MessageJournalTable = {
   chat_id: number;
@@ -10,6 +12,7 @@ export type MessageJournalTable = {
   revision: string;
   payload: string | null;
   next_attempt_at: number | null;
+  from_reply: number;
 };
 
 export async function migrateMessageJournal(database: Database): Promise<void> {
@@ -23,8 +26,22 @@ export async function migrateMessageJournal(database: Database): Promise<void> {
     .addColumn("revision", "text", (column) => column.notNull())
     .addColumn("payload", "text")
     .addColumn("next_attempt_at", "integer")
+    .addColumn("from_reply", "integer", (column) =>
+      column.notNull().defaultTo(0),
+    )
     .addPrimaryKeyConstraint("message_journal_pk", ["chat_id", "message_id"])
     .execute();
+  const journal = (await database.introspection.getTables()).find(
+    ({ name }) => name === "message_journal",
+  );
+  if (!journal?.columns.some(({ name }) => name === "from_reply")) {
+    await database.schema
+      .alterTable("message_journal")
+      .addColumn("from_reply", "integer", (column) =>
+        column.notNull().defaultTo(0),
+      )
+      .execute();
+  }
   await database.schema
     .createIndex("message_journal_pending")
     .ifNotExists()
@@ -51,6 +68,7 @@ export async function saveMessageForIndexing(
     revision: crypto.randomUUID(),
     payload: message ? JSON.stringify(message) : null,
     next_attempt_at: Date.now(),
+    from_reply: fromReply ? 1 : 0,
   };
   const result = await database
     .insertInto("message_journal")
@@ -96,6 +114,7 @@ export async function getRememberedMessage(
   chatId: number,
   messageId: number,
 ): Promise<MessageMetadata | undefined> {
+  if (APP_ENV.OPENSEARCH_URL) return getArchiveMessage(chatId, messageId);
   const row = await database
     .selectFrom("message_journal")
     .select("payload")

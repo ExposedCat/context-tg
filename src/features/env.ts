@@ -74,7 +74,11 @@ export const APP_ENV = {
   DANBOORU_USERNAME: getOptionalEnv("DANBOORU_USERNAME"),
   DANBOORU_TOKEN: getOptionalEnv("DANBOORU_TOKEN"),
   DANBOORU_API_KEY: getOptionalEnv("DANBOORU_API_KEY"),
-  QDRANT_URL: getRequiredEnv("QDRANT_URL"),
+  QDRANT_URL: getOptionalEnv("QDRANT_URL"),
   QDRANT_API_KEY: getOptionalEnv("QDRANT_API_KEY"),
   QDRANT_COLLECTION: getOptionalEnv("QDRANT_COLLECTION") ?? "messages",
+  OPENSEARCH_URL: getOptionalEnv("OPENSEARCH_URL"),
+  OPENSEARCH_AUTHORIZATION: getOptionalEnv("OPENSEARCH_AUTHORIZATION"),
+  OPENSEARCH_MESSAGES_INDEX:
+    getOptionalEnv("OPENSEARCH_MESSAGES_INDEX") ?? "context-messages-v1",
 } as const;

@@ -18,6 +18,12 @@ import {
   saveMessageForIndexing,
   setMessageIndexRetry,
 } from "./message-journal.ts";
+import {
+  attachMessageVector,
+  embedImportedMessages,
+  publishMessageRevision,
+  rankArchiveMessages,
+} from "./opensearch-messages.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
 import {
   getImageMimeTypeFromFilename,
@@ -99,6 +105,8 @@ type RememberedMessage = Partial<
   forward_sender_name?: string;
   forward_from_chat?: ForwardChat;
   forward_signature?: string;
+  forward_date?: number;
+  forward_from_message_id?: number;
 };
 
 type Sender = {
@@ -117,7 +125,7 @@ type ForwardChat = {
   title?: string;
 };
 
-type ForwardOrigin =
+type ForwardOrigin = { date?: number } & (
   | {
       type: "user";
       sender_user: Sender;
@@ -134,8 +142,10 @@ type ForwardOrigin =
   | {
       type: "channel";
       chat: ForwardChat;
+      message_id?: number;
       author_signature?: string;
-    };
+    }
+);
 
 type MessageEntity = {
   type: string;
@@ -144,6 +154,13 @@ type MessageEntity = {
 
 export type MessageMetadata = {
   text: string;
+  type?: string;
+  caption?: string;
+  forward_origin?: ForwardOrigin;
+  edited_at?: number;
+  sender_is_bot?: boolean;
+  sent_by_agent?: true;
+  telegram?: Omit<RememberedMessage, "reply_to_message">;
   date: string;
   date_timestamp: number;
   sender_name: string;
@@ -159,9 +176,14 @@ export type MessageMetadata = {
 type RememberedMedia = {
   type: string;
   file_id?: string;
+  file_unique_id?: string;
   name?: string;
   mime_type?: string;
   duration?: number;
+  width?: number;
+  height?: number;
+  size?: number;
+  reference?: string;
 };
 
 export type MessageSearchMatch = "semantic" | "lexical" | "phrase";
@@ -205,7 +227,7 @@ export type QdrantResponse<T> = {
 
 type QdrantPoint = {
   id: string | number;
-  score: number;
+  score?: number;
   payload?: Partial<MessageMetadata>;
 };
 
@@ -289,6 +311,8 @@ type IndexedTextMessageHandler = (
 let indexedTextMessageHandler: IndexedTextMessageHandler | undefined;
 
 function getQdrantUrl(path: string): string {
+  if (!APP_ENV.QDRANT_URL)
+    throw new Error("QDRANT_URL is required for the legacy archive.");
   return `${APP_ENV.QDRANT_URL.replace(/\/+$/, "")}${path}`;
 }
 
@@ -690,8 +714,7 @@ async function requestCloudflareEmbeddings(
     return [];
   }
 
-  await setupQdrant(firstVector.length);
-
+  if (!APP_ENV.OPENSEARCH_URL) await setupQdrant(firstVector.length);
   return vectors;
 }
 
@@ -819,8 +842,13 @@ async function embedQueriesForSearch(queries: string[]): Promise<number[][]> {
       { input },
       AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS),
     );
+    if (APP_ENV.OPENSEARCH_URL && vectors.length !== input.length)
+      throw new Error(
+        "Embedding service returned an incomplete search response.",
+      );
     return vectors;
   } catch (error) {
+    if (APP_ENV.OPENSEARCH_URL) throw error;
     logError(
       "Message embeddings unavailable; using text-only indexing or search",
       {
@@ -979,6 +1007,37 @@ function getForwardedFromName(message: RememberedMessage): string | undefined {
   return undefined;
 }
 
+function getForwardOrigin(
+  message: RememberedMessage,
+): ForwardOrigin | undefined {
+  if (message.forward_origin) return message.forward_origin;
+  const date = message.forward_date;
+  if (message.forward_from)
+    return { type: "user", sender_user: message.forward_from, date };
+  if (message.forward_sender_name)
+    return {
+      type: "hidden_user",
+      sender_user_name: message.forward_sender_name,
+      date,
+    };
+  if (message.forward_from_chat) {
+    return message.forward_from_message_id === undefined
+      ? {
+          type: "chat",
+          sender_chat: message.forward_from_chat,
+          author_signature: message.forward_signature,
+          date,
+        }
+      : {
+          type: "channel",
+          chat: message.forward_from_chat,
+          author_signature: message.forward_signature,
+          message_id: message.forward_from_message_id,
+          date,
+        };
+  }
+}
+
 function getMessageText(message: RememberedMessage): string | undefined {
   const text =
     message.text ?? message.caption ?? getRichMessageText(message.rich_message);
@@ -1007,10 +1066,16 @@ function getAttachment(
     ...(typeof details.file_id === "string"
       ? { file_id: details.file_id }
       : {}),
+    ...(typeof details.file_unique_id === "string"
+      ? { file_unique_id: details.file_unique_id }
+      : {}),
     ...(mimeType !== undefined ? { mime_type: mimeType } : {}),
     ...(typeof details.duration === "number"
       ? { duration: details.duration }
       : {}),
+    ...(typeof details.width === "number" && { width: details.width }),
+    ...(typeof details.height === "number" && { height: details.height }),
+    ...(typeof details.file_size === "number" && { size: details.file_size }),
   };
 }
 
@@ -1069,24 +1134,37 @@ export async function formatRememberedMessageContent(
   database: Database,
   message: RememberedMessage,
   media = getMessageMedia(message),
+  imageMarkdown?: ReadonlyMap<string, string>,
 ): Promise<string> {
-  const imageReferences = await Promise.all(
-    getMessageImageAttachments(message).map(async ({ fileId, mediaType }) => {
-      const image = await saveImageFileId(database, fileId, mediaType);
-      return [fileId, formatImageMarkdown(image.id, image.media_type)] as const;
-    }),
-  );
-  const imageMarkdown = new Map(imageReferences);
+  const references =
+    imageMarkdown ?? (await getRememberedImageReferences(database, message));
   const parts = [
     ...media.map(
       (attachment) =>
-        (attachment.file_id && imageMarkdown.get(attachment.file_id)) ||
+        (attachment.file_id && references.get(attachment.file_id)) ||
         formatMediaMarker(attachment),
     ),
     getOtherContent(message),
     getMessageText(message),
   ].filter((part): part is string => part !== undefined && part.trim() !== "");
   return parts.join("\n") || "[Telegram message]";
+}
+
+async function getRememberedImageReferences(
+  database: Database,
+  message: RememberedMessage,
+) {
+  return new Map(
+    await Promise.all(
+      getMessageImageAttachments(message).map(async ({ fileId, mediaType }) => {
+        const image = await saveImageFileId(database, fileId, mediaType);
+        return [
+          fileId,
+          formatImageMarkdown(image.id, image.media_type),
+        ] as const;
+      }),
+    ),
+  );
 }
 
 function getMessageSender(message: RememberedMessage): Sender | undefined {
@@ -1114,21 +1192,38 @@ async function buildMessageMetadata(
   database: Database,
   message: RememberedMessage,
   chatId: number,
+  sentByAgent: boolean,
 ): Promise<MessageMetadata> {
   const sender = getMessageSender(message);
-  const media = getMessageMedia(message);
+  const images = await getRememberedImageReferences(database, message);
+  const media = getMessageMedia(message).map((attachment) => {
+    const reference = attachment.file_id && images.get(attachment.file_id);
+    return reference ? { ...attachment, reference } : attachment;
+  });
   const content = await formatRememberedMessageContent(
     database,
     message,
     media,
+    images,
   );
   const forwardedFromName = getForwardedFromName(message);
   const threadId = getMessageThreadId(message);
   const replyToMessageId = getReplyToMessageId(message);
+  const { reply_to_message: _, ...telegram } = message;
   return {
     text: forwardedFromName
       ? `Forwarded from ${JSON.stringify(forwardedFromName)}\n${content}`
       : content,
+    type:
+      media[0]?.type ??
+      OTHER_CONTENT_KEYS.find((key) => message[key] !== undefined) ??
+      (message.rich_message ? "rich_message" : "text"),
+    ...(message.caption !== undefined && { caption: message.caption }),
+    ...(APP_ENV.OPENSEARCH_URL && { telegram }),
+    forward_origin: getForwardOrigin(message),
+    ...(message.edit_date !== undefined && { edited_at: message.edit_date }),
+    ...(sender?.is_bot !== undefined && { sender_is_bot: sender.is_bot }),
+    ...(sentByAgent && { sent_by_agent: true as const }),
     date: new Date(message.date * 1000).toISOString(),
     date_timestamp: message.date,
     sender_name: sender ? getSenderName(sender) : String(chatId),
@@ -1220,6 +1315,7 @@ export function isMessageMetadata(
     typeof payload.sender_id === "number" &&
     typeof payload.chat_id === "number" &&
     typeof payload.message_id === "number" &&
+    (payload.type === undefined || typeof payload.type === "string") &&
     (payload.media_group_id === undefined ||
       typeof payload.media_group_id === "string") &&
     (payload.reply_to_message_id === undefined ||
@@ -1295,6 +1391,8 @@ async function searchSemanticList(
   options: MessageSearchOptions,
   limit: number,
 ): Promise<QdrantPoint[]> {
+  if (APP_ENV.OPENSEARCH_URL)
+    return rankArchiveMessages(options, limit, { vector });
   const response = await qdrantRequest<QdrantPoint[]>(
     getCollectionPath("/points/search"),
     {
@@ -1324,6 +1422,11 @@ async function searchLexicalList(
   options: MessageSearchOptions,
   limit: number,
 ): Promise<QdrantScrollPoint[]> {
+  if (APP_ENV.OPENSEARCH_URL)
+    return rankArchiveMessages(options, limit, {
+      text: query,
+      literal: matchType === "phrase",
+    });
   const response = await qdrantRequest<QdrantScrollResult>(
     getCollectionPath("/points/scroll"),
     {
@@ -1372,6 +1475,7 @@ export async function search(
   ];
   const vectors = await embedQueriesForSearch(queries);
   if (
+    !APP_ENV.OPENSEARCH_URL &&
     vectors.length === 0 &&
     (queries.length > 0 || exactPhrases.length > 0) &&
     !(await ensureMessagePayloadIndexes())
@@ -1436,7 +1540,16 @@ function queueMessageIndex(
         const payload = row.payload
           ? (JSON.parse(row.payload) as MessageMetadata)
           : null;
-        indexed = await indexMessage(chatId, messageId, payload, api);
+        if (APP_ENV.OPENSEARCH_URL) {
+          await publishMessageRevision(row);
+          const vector = payload
+            ? await embedMessageForHistory(payload, api)
+            : undefined;
+          if (vector) await attachMessageVector(row, vector);
+          indexed = payload === null || vector !== undefined;
+        } else {
+          indexed = await indexMessage(chatId, messageId, payload, api);
+        }
       } catch (error) {
         logError("Failed to index Telegram message; will retry", {
           chatId,
@@ -1470,6 +1583,7 @@ export async function waitForMessageIndexes(
   database: Database | undefined,
   chatId: number,
 ): Promise<void> {
+  if (APP_ENV.OPENSEARCH_URL) return;
   if (!database) return;
   const indexes = activeMessageIndexes.get(database);
   if (!indexes) return;
@@ -1502,6 +1616,12 @@ export function startMessageIndexDispatcher(
             : [queueMessageIndex(database, chat_id, message_id, api)],
         ),
       );
+      if (APP_ENV.OPENSEARCH_URL)
+        await embedImportedMessages(
+          MESSAGE_INDEX_RETRY_BATCH_SIZE,
+          (message) => embedMessageForHistory(message, api),
+          MESSAGE_INDEX_RETRY_MS,
+        );
     } catch (error) {
       logError("Failed to retry pending Telegram messages", { error });
     } finally {
@@ -1531,11 +1651,30 @@ function isChatMessage(
 
 type RecordedMessage = { indexed: Promise<boolean> };
 
+async function publishNewMessage(
+  database: Database,
+  chatId: number,
+  messageId: number,
+) {
+  if (!APP_ENV.OPENSEARCH_URL) return;
+  try {
+    const row = await getPendingMessageIndex(database, chatId, messageId);
+    if (row) await publishMessageRevision(row);
+  } catch (error) {
+    logError("Message is queued for OpenSearch publication", {
+      chatId,
+      messageId,
+      error,
+    });
+  }
+}
+
 export async function rememberTelegramMessage(
   database: Database,
   message: RememberedMessage,
   fromReply = false,
   api?: Api,
+  sentByAgent = false,
 ): Promise<RecordedMessage | undefined> {
   if (!isChatMessage(message)) return undefined;
   // Capture receipt order before resolving attachments, which can finish out
@@ -1544,7 +1683,12 @@ export async function rememberTelegramMessage(
   lastObservation = observedAt;
   const chatId = message.chat.id;
   try {
-    const payload = await buildMessageMetadata(database, message, chatId);
+    const payload = await buildMessageMetadata(
+      database,
+      message,
+      chatId,
+      sentByAgent,
+    );
     const saved = await saveMessageForIndexing(
       database,
       chatId,
@@ -1555,6 +1699,7 @@ export async function rememberTelegramMessage(
       observedAt,
     );
     if (!saved) return undefined;
+    await publishNewMessage(database, chatId, message.message_id);
     return {
       indexed: queueMessageIndex(database, chatId, message.message_id, api),
     };
@@ -1576,8 +1721,10 @@ async function forgetTelegramMessage(
   try {
     if (
       await saveMessageForIndexing(database, chatId, messageId, null, 0, false)
-    )
+    ) {
+      await publishNewMessage(database, chatId, messageId);
       void queueMessageIndex(database, chatId, messageId);
+    }
   } catch (error) {
     logError("Failed to record Telegram message deletion", {
       chatId,
@@ -1649,6 +1796,7 @@ export function createMessageIndexTransformer(
             },
             false,
             api,
+            true,
           ),
         ];
       }),
@@ -1657,18 +1805,23 @@ export function createMessageIndexTransformer(
   };
 }
 
-export async function rememberIncomingMessages(
-  ctx: Context,
-): Promise<RecordedMessage | undefined> {
+function getRememberableUpdate(ctx: Context) {
   const { update } = ctx;
-  const message =
+  return (
     update.message ??
     update.edited_message ??
     update.channel_post ??
     update.edited_channel_post ??
     (update.guest_message?.chat.type === "supergroup"
       ? update.guest_message
-      : undefined);
+      : undefined)
+  );
+}
+
+export async function rememberIncomingMessages(
+  ctx: Context,
+): Promise<RecordedMessage | undefined> {
+  const message = getRememberableUpdate(ctx);
   if (!message) return undefined;
 
   const recorded = rememberTelegramMessage(

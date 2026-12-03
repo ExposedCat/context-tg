@@ -591,7 +591,12 @@ test("slash commands are indexed and reindexed without triggering automatic resp
     strictEqual(embedded.length, cases.length);
     deepStrictEqual(triggered, [6, 7, 8]);
     deepStrictEqual(indexed.at(-1)?.media, [
-      { type: "voice", file_id: "voice-file", duration: 12 },
+      {
+        type: "voice",
+        file_id: "voice-file",
+        file_unique_id: "voice",
+        duration: 12,
+      },
     ]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -998,7 +1003,14 @@ test("Telegram sends and edits appear in history and search, including rich imag
     strictEqual(reply.sender_id, bot.id);
     ok(reply.text.includes("Cheese diagram"));
     ok(reply.text.includes("tg://photo?id=image_"));
-    deepStrictEqual(reply.media, [{ type: "photo" }]);
+    deepStrictEqual(reply.media, [
+      {
+        type: "photo",
+        width: 100,
+        height: 100,
+        reference: reply.text.match(/!\[\]\(tg:\/\/photo\?id=[^)]+\)/)?.[0],
+      },
+    ]);
     const windows = JSON.parse(
       String(
         await executeSearchChat(

@@ -1,4 +1,5 @@
 import type { Database } from "./database.ts";
+import { APP_ENV } from "./env.ts";
 import { readMessagesByIds, readMessageWindow } from "./last-messages.ts";
 import { getJournaledMessages } from "./message-journal.ts";
 import {
@@ -41,6 +42,18 @@ function copyMessageMetadata(message: MessageMetadata): MessageMetadata {
     sender_id: message.sender_id,
     chat_id: message.chat_id,
     message_id: message.message_id,
+    ...(message.type !== undefined && { type: message.type }),
+    ...(message.caption !== undefined && { caption: message.caption }),
+    ...(message.forward_origin !== undefined && {
+      forward_origin: message.forward_origin,
+    }),
+    ...(message.sender_is_bot !== undefined && {
+      sender_is_bot: message.sender_is_bot,
+    }),
+    ...(message.sent_by_agent !== undefined && {
+      sent_by_agent: message.sent_by_agent,
+    }),
+    ...(message.edited_at !== undefined && { edited_at: message.edited_at }),
     ...(message.media_group_id !== undefined
       ? { media_group_id: message.media_group_id }
       : {}),
@@ -200,7 +213,7 @@ export async function searchMessageWindows(
     Math.min(MAX_ANCHOR_LIMIT, options.limit ?? DEFAULT_ANCHOR_LIMIT),
   );
   let anchors = await search({ ...options, limit: anchorLimit });
-  if (database) {
+  if (database && !APP_ENV.OPENSEARCH_URL) {
     const recorded = await getJournaledMessages(
       database,
       chatId,

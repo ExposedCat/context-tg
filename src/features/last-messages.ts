@@ -1,5 +1,6 @@
 import { createDebug } from "@grammyjs/debug";
 import type { Database } from "./database.ts";
+import { APP_ENV } from "./env.ts";
 import {
   getJournaledMessages,
   type RememberedMessagePage,
@@ -15,6 +16,7 @@ import {
   type QdrantResponse,
   qdrantRequest,
 } from "./messages.ts";
+import { readArchiveMessagePage } from "./opensearch-messages.ts";
 
 type LastMessagesContext = {
   database?: Database;
@@ -133,6 +135,7 @@ async function readMessagePage(
   filter: Record<string, unknown>,
   orderBy?: Record<string, unknown>,
 ): Promise<MessageMetadata[]> {
+  if (APP_ENV.OPENSEARCH_URL) return readArchiveMessagePage(page);
   const indexed = readIndexedMessagePage(page.limit, filter, orderBy);
   if (!database) return indexed;
 
@@ -215,6 +218,10 @@ export async function readMessageWindow({
     },
     { key: "message_id", direction: "asc", start_from: anchorMessageId },
   );
+  if (APP_ENV.OPENSEARCH_URL) {
+    const [beforePage, afterPage] = await Promise.all([previous, following]);
+    return [...beforePage, ...afterPage];
+  }
   const [beforePage, afterPage] = await Promise.allSettled([
     previous,
     following,

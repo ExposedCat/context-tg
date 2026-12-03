@@ -1,0 +1,427 @@
+import { APP_ENV } from "./env.ts";
+import type {
+  MessageJournalTable,
+  RememberedMessagePage,
+} from "./message-journal.ts";
+import type {
+  MessageMetadata,
+  MessageSearchOptions,
+  MessageThreadScope,
+} from "./messages.ts";
+
+export const MESSAGE_VECTOR_DIMENSIONS = 768;
+export const ARCHIVE_MIGRATION_ID = "archive:verified-v1";
+
+type SearchClause = Record<string, unknown>;
+type Hit<T> = { _id: string; _source: T };
+type SearchResponse<T> = {
+  hits: { hits: Hit<T>[] };
+  timed_out: boolean;
+};
+
+export type ArchiveMessage = {
+  record_type: "message";
+  chat_id: number;
+  message_id: number;
+  deleted: boolean;
+  message?: MessageMetadata;
+  literal?: string;
+  vector?: number[];
+  revision?: string;
+  edit_date?: number;
+  observed_at?: number;
+  legacy_id?: string;
+  embedding_due_at?: number;
+};
+
+const indexName = encodeURIComponent(APP_ENV.OPENSEARCH_MESSAGES_INDEX);
+
+export async function archiveRequest<T>(
+  path: string,
+  body?: unknown,
+  method = body === undefined ? "GET" : "POST",
+): Promise<T> {
+  const url = APP_ENV.OPENSEARCH_URL;
+  if (!url)
+    throw new Error("OPENSEARCH_URL is required for the message archive.");
+  const response = await fetch(`${url.replace(/\/+$/, "")}${path}`, {
+    method,
+    headers: {
+      "content-type":
+        path === "/_bulk" ? "application/x-ndjson" : "application/json",
+      ...(APP_ENV.OPENSEARCH_AUTHORIZATION
+        ? { authorization: APP_ENV.OPENSEARCH_AUTHORIZATION }
+        : {}),
+    },
+    body:
+      path === "/_bulk"
+        ? String(body)
+        : body === undefined
+          ? undefined
+          : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    throw Object.assign(
+      new Error(
+        `OpenSearch ${method} ${path} failed (${response.status}): ${result.error?.type ?? "unknown error"}`,
+      ),
+      {
+        status: response.status,
+        type: result.error?.type,
+      },
+    );
+  }
+  return result as T;
+}
+
+export function archivePath(suffix = ""): string {
+  return `/${indexName}${suffix}`;
+}
+
+export function archiveMessageId(chatId: number, messageId: number): string {
+  return `message:${chatId}:${messageId}`;
+}
+
+export async function requireVerifiedMessageArchive(): Promise<void> {
+  const result = await archiveRequest<{ _source: { verified?: boolean } }>(
+    archivePath(`/_doc/${ARCHIVE_MIGRATION_ID}`),
+  );
+  if (result._source.verified !== true)
+    throw new Error("Message archive migration has not been verified.");
+}
+
+export async function getArchiveMessage(
+  chatId: number,
+  messageId: number,
+): Promise<MessageMetadata | undefined> {
+  try {
+    const result = await archiveRequest<{ _source: ArchiveMessage }>(
+      archivePath(`/_doc/${archiveMessageId(chatId, messageId)}`),
+    );
+    return result._source.deleted ? undefined : result._source.message;
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "status" in error &&
+      error.status === 404 &&
+      "type" in error &&
+      error.type === undefined
+    )
+      return undefined;
+    throw error;
+  }
+}
+
+const long = { type: "long" };
+const keyword = { type: "keyword" };
+
+export function messageArchiveMapping() {
+  return {
+    settings: { "index.knn": true },
+    mappings: {
+      dynamic: false,
+      properties: {
+        record_type: keyword,
+        import_run: keyword,
+        chat_id: long,
+        message_id: long,
+        deleted: { type: "boolean" },
+        embedding_due_at: long,
+        literal: { type: "wildcard" },
+        vector: {
+          type: "knn_vector",
+          dimension: MESSAGE_VECTOR_DIMENSIONS,
+          method: { name: "hnsw", engine: "lucene", space_type: "cosinesimil" },
+        },
+        message: {
+          properties: {
+            text: { type: "text" },
+            date_timestamp: long,
+            sender_id: long,
+            sender_name: { type: "text" },
+            sent_by_agent: { type: "boolean" },
+            type: keyword,
+            thread_id: long,
+            reply_to_message_id: long,
+            media_group_id: keyword,
+            media: { properties: { type: keyword, file_unique_id: keyword } },
+            forward_origin: {
+              properties: {
+                type: keyword,
+                sender_user: { properties: { id: long } },
+                sender_chat: { properties: { id: long } },
+                chat: { properties: { id: long } },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
+function normalizedText(text: string): string {
+  return text.normalize("NFKC").toLowerCase();
+}
+
+export function archiveMessage(
+  chatId: number,
+  messageId: number,
+  message: MessageMetadata | null,
+): ArchiveMessage {
+  return {
+    record_type: "message",
+    chat_id: chatId,
+    message_id: messageId,
+    deleted: message === null,
+    ...(message && { message, literal: normalizedText(message.text) }),
+  };
+}
+
+const publishRevisionScript = `
+  if (ctx.op != 'create') {
+    if (params.from_reply || ctx._source.revision == params.doc.revision ||
+        (ctx._source.deleted && !params.doc.deleted) ||
+        (ctx._source.revision != null && !params.doc.deleted &&
+          (ctx._source.edit_date > params.doc.edit_date ||
+           (ctx._source.edit_date == params.doc.edit_date &&
+            ctx._source.observed_at >= params.doc.observed_at)))) {
+      ctx.op = 'noop';
+      return;
+    }
+    if (!params.doc.deleted && ctx._source.message != null && ctx._source.message.sent_by_agent == true) {
+      params.doc.message.sent_by_agent = true;
+    }
+  }
+  ctx._source.clear();
+  ctx._source.putAll(params.doc);
+`;
+
+export async function publishMessageRevision(
+  row: MessageJournalTable,
+): Promise<void> {
+  const payload =
+    row.payload === null ? null : (JSON.parse(row.payload) as MessageMetadata);
+  const doc = {
+    ...archiveMessage(row.chat_id, row.message_id, payload),
+    revision: row.revision,
+    edit_date: row.edit_date,
+    observed_at: row.observed_at,
+  };
+  await archiveRequest(
+    archivePath(
+      `/_update/${archiveMessageId(row.chat_id, row.message_id)}?retry_on_conflict=5&refresh=wait_for`,
+    ),
+    {
+      scripted_upsert: true,
+      upsert: {},
+      script: {
+        source: publishRevisionScript,
+        params: { doc, from_reply: row.from_reply === 1 },
+      },
+    },
+  );
+}
+
+export async function attachMessageVector(
+  row: MessageJournalTable,
+  vector: number[],
+): Promise<void> {
+  await archiveRequest(
+    archivePath(
+      `/_update/${archiveMessageId(row.chat_id, row.message_id)}?retry_on_conflict=5&refresh=wait_for`,
+    ),
+    {
+      script: {
+        source:
+          "if (ctx._source.revision == params.revision && !ctx._source.deleted) { ctx._source.vector = params.vector; ctx._source.remove('embedding_due_at') } else { ctx.op = 'noop' }",
+        params: { revision: row.revision, vector },
+      },
+    },
+  );
+}
+
+export async function embedImportedMessages(
+  limit: number,
+  embed: (message: MessageMetadata) => Promise<number[] | undefined>,
+  retryDelay: number,
+): Promise<void> {
+  const result = await archiveRequest<SearchResponse<ArchiveMessage>>(
+    archivePath("/_search?allow_partial_search_results=false"),
+    {
+      size: limit,
+      sort: [{ embedding_due_at: "asc" }],
+      query: {
+        bool: {
+          filter: [
+            { term: { record_type: "message" } },
+            { range: { embedding_due_at: { lte: Date.now() } } },
+          ],
+        },
+      },
+    },
+  );
+  if (result.timed_out)
+    throw new Error("OpenSearch embedding queue query timed out.");
+  await Promise.all(
+    result.hits.hits.map(async ({ _id, _source }) => {
+      if (!_source.revision || !_source.message)
+        throw new Error(`Invalid embedding job: ${_id}`);
+      const vector = await embed(_source.message);
+      await archiveRequest(
+        archivePath(`/_update/${_id}?retry_on_conflict=5&refresh=wait_for`),
+        {
+          script: {
+            source: `
+          if (ctx._source.revision != params.revision || ctx._source.embedding_due_at == null) {
+            ctx.op = 'noop';
+          } else if (params.vector == null) {
+            ctx._source.embedding_due_at = params.retry_at;
+          } else {
+            ctx._source.vector = params.vector;
+            ctx._source.remove('embedding_due_at');
+          }
+        `,
+            params: {
+              revision: _source.revision,
+              vector: vector ?? null,
+              retry_at: Date.now() + retryDelay,
+            },
+          },
+        },
+      );
+    }),
+  );
+}
+
+function term(field: string, value: string | number | boolean): SearchClause {
+  return { term: { [field]: value } };
+}
+
+function filterForScope(
+  chatId?: number,
+  threadId?: MessageThreadScope,
+): SearchClause[] {
+  if (chatId === undefined || !Number.isSafeInteger(chatId))
+    throw new Error("Message archive searches require a Telegram chat ID.");
+  return [
+    term("record_type", "message"),
+    term("deleted", false),
+    term("chat_id", chatId),
+    ...(threadId === null
+      ? [{ bool: { must_not: [{ exists: { field: "message.thread_id" } }] } }]
+      : threadId === undefined
+        ? []
+        : [term("message.thread_id", threadId)]),
+  ];
+}
+
+function filtersForSearch(
+  options: Pick<
+    MessageSearchOptions,
+    "chatId" | "threadId" | "senderId" | "from" | "to"
+  >,
+): SearchClause[] {
+  const filters = filterForScope(options.chatId, options.threadId);
+  if (options.senderId !== undefined)
+    filters.push(term("message.sender_id", options.senderId));
+  if (options.from || options.to)
+    filters.push({
+      range: {
+        "message.date_timestamp": {
+          ...(options.from && {
+            gte: Math.ceil(options.from.getTime() / 1000),
+          }),
+          ...(options.to && { lte: Math.floor(options.to.getTime() / 1000) }),
+        },
+      },
+    });
+  return filters;
+}
+
+function literalFilter(text: string): SearchClause {
+  return {
+    wildcard: {
+      literal: {
+        value: `*${normalizedText(text).replace(/[\\*?]/g, "\\$&")}*`,
+      },
+    },
+  };
+}
+
+async function archiveSearch(
+  query: SearchClause,
+  size: number,
+  sort?: SearchClause[],
+) {
+  const result = await archiveRequest<
+    SearchResponse<Pick<ArchiveMessage, "message">>
+  >(archivePath("/_search?allow_partial_search_results=false"), {
+    size,
+    query,
+    _source: { includes: ["message"], excludes: ["message.telegram"] },
+    track_total_hits: false,
+    ...(sort && { sort }),
+  });
+  if (result.timed_out) throw new Error("OpenSearch message query timed out.");
+  return result.hits;
+}
+
+function requirePayload(
+  hit: Hit<Pick<ArchiveMessage, "message">>,
+): MessageMetadata {
+  if (!hit._source.message)
+    throw new Error(`Message archive document ${hit._id} has no payload.`);
+  return hit._source.message;
+}
+
+export async function readArchiveMessagePage(
+  page: RememberedMessagePage,
+): Promise<MessageMetadata[]> {
+  const filter = filterForScope(page.chatId, page.threadId);
+  if (page.maxId !== undefined)
+    filter.push({ range: { message_id: { lte: page.maxId } } });
+  if (page.afterId !== undefined)
+    filter.push({ range: { message_id: { gt: page.afterId } } });
+  if (page.ids) filter.push({ terms: { message_id: page.ids } });
+  if (page.mediaGroupId !== undefined)
+    filter.push(term("message.media_group_id", page.mediaGroupId));
+  const result = await archiveSearch({ bool: { filter } }, page.limit, [
+    { message_id: page.afterId === undefined ? "desc" : "asc" },
+  ]);
+  return result.hits
+    .map(requirePayload)
+    .sort((a, b) => a.message_id - b.message_id);
+}
+
+export async function rankArchiveMessages(
+  options: MessageSearchOptions,
+  limit: number,
+  match: { vector: number[] } | { text: string; literal: boolean },
+) {
+  const filter = filtersForSearch(options);
+  const scope = { bool: { filter } };
+  let query: SearchClause;
+  let sort: SearchClause[] | undefined;
+  if ("vector" in match) {
+    query = {
+      knn: { vector: { vector: match.vector, k: limit, filter: scope } },
+    };
+  } else if (match.literal) {
+    filter.push(literalFilter(match.text));
+    query = scope;
+    sort = [{ "message.date_timestamp": "desc" }, { message_id: "desc" }];
+  } else {
+    query = {
+      bool: { filter, must: [{ match: { "message.text": match.text } }] },
+    };
+  }
+  const result = await archiveSearch(query, limit, sort);
+  return result.hits.map((hit) => ({
+    id: hit._id,
+    payload: requirePayload(hit),
+  }));
+}

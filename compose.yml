@@ -17,10 +17,10 @@ services:
       - ./data:/app/data:Z
       - ./secrets:/run/secrets/context:ro,Z
     depends_on:
-      - qdrant
       - searxng
     networks:
       - default
+      - message-archive
       - dev-infra
       - finance-mcp
     restart: unless-stopped
@@ -34,6 +34,21 @@ services:
       - "6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
+
+  opensearch:
+    image: docker.io/opensearchproject/opensearch:3.6.0
+    profiles:
+      - archive
+    environment:
+      discovery.type: single-node
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    networks:
+      - message-archive
+    restart: unless-stopped
 
   searxng:
     build:
@@ -52,9 +67,12 @@ services:
 
 volumes:
   qdrant_data:
+  opensearch_data:
 
 networks:
   default:
+  message-archive:
+    internal: true
   finance-mcp:
     name: ${FINANCE_MCP_NETWORK:-finance-mcp}
     external: true

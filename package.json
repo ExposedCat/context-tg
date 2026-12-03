@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "bun src/app.ts",
+    "migrate:message-archive": "bun src/scripts/migrate-message-archive.ts",
     "dev": "./dev.sh",
     "test": "bun --no-env-file test --parallel",
     "typecheck": "tsc --noEmit",

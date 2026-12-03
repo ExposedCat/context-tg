@@ -666,6 +666,46 @@ to change the limits.
 
 ## Remembered-message search
 
+With `OPENSEARCH_URL` configured, the bot reads message history, reply parents,
+and search results from one OpenSearch index. A confirmed Telegram message is
+published with its chat and message IDs before embedding. Text, attachment
+metadata, and reply links are visible while the embedding is pending. The
+SQLite journal provides durable delivery and embedding retries. Users and the
+bot share the same archive. The app restricts reads and search to the active
+chat and the requested topic scope.
+
+### Moving the archive to OpenSearch
+
+1. Start an OpenSearch instance. The optional Compose service is available
+   with `docker compose --profile archive up -d opensearch`. It stays on
+   the internal Compose network with no published port. Use an authenticated
+   private endpoint if OpenSearch runs outside that network.
+2. Stop the bot and any other archive writers. Keep the existing SQLite file
+   and Qdrant collection backed up. Set `OPENSEARCH_URL` (Compose uses
+   `http://opensearch:9200`), `OPENSEARCH_MESSAGES_INDEX`, and the existing
+   SQLite and Qdrant connection settings for the importer.
+3. Run `bun run migrate:message-archive --sources-stopped`. For Compose, run
+   the equivalent command inside the bot container with
+   `docker compose --profile archive run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
+   Only use `--empty-qdrant` for a new installation with no Qdrant source.
+4. Start the bot with `OPENSEARCH_URL` set. Startup requires the import
+   verification marker in OpenSearch. The legacy Qdrant service can be
+   stopped after verification. Keep its snapshot and the SQLite database.
+
+The importer reads the existing sources without changing them. It keeps an
+exact copy of each Qdrant point and SQLite journal row, including its original
+metadata, vectors, and deletion markers. It checks each write by reading the
+document back and compares source and target totals before marking the index
+verified. SQLite edits and deletions take precedence in the searchable view.
+Use a fresh index name if the source changed after a failed import. Messages
+that were never captured, or Telegram metadata never saved by an older
+version, require a separate historical source to recover.
+
+The cutover moves message reads and search. SQLite still holds app settings,
+credits, reminders, checkpoints, and existing image reference mappings.
+
+### Before OpenSearch cutover
+
 Incoming chat messages and Telegram-confirmed bot sends are saved in SQLite and
 indexed in Qdrant by chat and message ID. The record includes the sender, topic,
 reply parent, album ID, text or caption, and available attachment metadata.

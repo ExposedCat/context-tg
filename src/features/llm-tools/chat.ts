@@ -206,6 +206,18 @@ function formatMessageData(
     text: normalizeWhitespace(message.text),
   };
 
+  if (message.type !== undefined) {
+    data.type = message.type;
+  }
+  if (message.forward_origin !== undefined)
+    data.forward_origin = message.forward_origin;
+  if (message.caption !== undefined) data.caption = message.caption;
+  if (message.sender_is_bot !== undefined)
+    data.sender_is_bot = message.sender_is_bot;
+  if (message.sent_by_agent !== undefined)
+    data.sent_by_agent = message.sent_by_agent;
+  if (message.edited_at !== undefined) data.edited_at = message.edited_at;
+
   if (message.thread_id !== undefined) {
     data.thread_id = message.thread_id;
   }
@@ -219,7 +231,9 @@ function formatMessageData(
   }
 
   if (message.media) {
-    data.media = message.media.map(({ file_id: _, ...media }) => media);
+    data.media = message.media.map(
+      ({ file_id: _, file_unique_id: __, ...media }) => media,
+    );
   }
 
   if ("score" in message) {
