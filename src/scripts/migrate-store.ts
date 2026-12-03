@@ -31,11 +31,12 @@ const BATCH_SIZE = 200;
 const BATCH_BYTES = 4 * 1024 * 1024;
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000];
 const PRECOPY_ID = "store:precopy";
-// Rows changed this close to the pre-copy start are copied again in full.
+// Rows changed this close to the newest pre-copied change are copied again.
 const PRECOPY_MARGIN_MS = 10 * 60_000;
-// Fields that show whether a large row changed since it was copied.
-const FINGERPRINTS: Record<string, readonly string[]> = {
-  llm_chat_responses: ["updated_at"],
+// Large tables whose rows record when they last changed. Rows of other
+// large tables are copied again in full by the final import.
+const CHANGE_COLUMNS: Record<string, string> = {
+  llm_chat_responses: "updated_at",
 };
 
 type Totals = Record<string, number>;
@@ -45,7 +46,8 @@ function isTransient(error: unknown): boolean {
   return (
     detail?.name === "TimeoutError" ||
     error instanceof TypeError ||
-    (typeof detail?.status === "number" && detail.status >= 500)
+    (typeof detail?.status === "number" &&
+      (detail.status >= 500 || detail.status === 429))
   );
 }
 
@@ -91,9 +93,10 @@ async function getMeta<T>(id: string): Promise<T | undefined> {
 async function getStored(
   table: TableSchema,
   ids: readonly string[],
-  fields?: readonly string[],
+  withSource = true,
 ): Promise<Map<string, Row>> {
-  const query = fields ? `?_source_includes=${fields.join(",")}` : "";
+  // Without the source, OpenSearch only checks that the documents exist.
+  const query = withSource ? "" : "?_source=false";
   const result = await archiveRequest<{
     docs: { _id: string; found?: boolean; _source?: Row; error?: unknown }[];
   }>(`/_mget${query}`, {
@@ -102,7 +105,7 @@ async function getStored(
   const stored = new Map<string, Row>();
   for (const doc of result.docs) {
     if (doc.error) throw new Error(`OpenSearch could not read ${doc._id}.`);
-    if (doc.found && doc._source) stored.set(doc._id, doc._source);
+    if (doc.found) stored.set(doc._id, doc._source ?? {});
   }
   return stored;
 }
@@ -191,18 +194,53 @@ async function copyCachedTable(
   return expected.size;
 }
 
-/** Large tables: copy rows that are missing or changed, verifying each write. */
+/**
+ * Large tables: copy rows that are missing, or changed since `changedSince`,
+ * verifying each write. Without `changedSince`, existing rows are skipped;
+ * with `null`, every row is copied.
+ */
 async function syncLazyTable(
   sqlite: Sqlite,
   table: TableSchema,
-  rewriteSince?: number,
-): Promise<{ total: number; written: number }> {
+  changedSince?: string | null,
+): Promise<{ total: number; written: number; newest?: string }> {
   if (!hasTable(sqlite, table.name)) return { total: 0, written: 0 };
-  const fingerprint = FINGERPRINTS[table.name];
+  const changeColumn = CHANGE_COLUMNS[table.name];
   let total = 0;
   let written = 0;
+  let newest: string | undefined;
   let batch: Row[] = [];
   let batchBytes = 0;
+  const syncRows = async (rows: Row[]) => {
+    const ids = rows.map((row) => getRowId(table, row));
+    const existing =
+      changedSince === null ? new Map() : await getStored(table, ids, false);
+    const changed = rows.filter((row, index) => {
+      if (!existing.has(ids[index] as string)) return true;
+      if (changedSince === undefined || changedSince === null)
+        return changedSince === null;
+      const changedAt = changeColumn ? row[changeColumn] : undefined;
+      return typeof changedAt !== "string" || changedAt >= changedSince;
+    });
+    if (changed.length === 0) return;
+    await writeStoreChanges(
+      changed.map((row) => ({
+        table: table.name,
+        id: getRowId(table, row),
+        row,
+      })),
+    );
+    const copies = await getStored(
+      table,
+      changed.map((row) => getRowId(table, row)),
+    );
+    for (const row of changed)
+      if (!isDeepStrictEqual(copies.get(getRowId(table, row)), row))
+        throw new Error(
+          `${table.name} row ${getRowId(table, row)} does not match the source.`,
+        );
+    written += changed.length;
+  };
   const flush = async () => {
     if (batch.length === 0) return;
     const rows = batch.map((raw) => toStoreRow(table, raw));
@@ -213,51 +251,18 @@ async function syncLazyTable(
     if (Math.floor(total / 5_000) !== Math.floor((total - rows.length) / 5_000))
       log(table.name, { total, written });
   };
-  const syncRows = async (rows: Row[]) => {
-    const ids = rows.map((row) => getRowId(table, row));
-    const current = await getStored(table, ids, fingerprint);
-    const changed = rows.filter((row, index) => {
-      const existing = current.get(ids[index] as string);
-      if (!existing) return true;
-      if (
-        rewriteSince !== undefined &&
-        typeof row.updated_at === "string" &&
-        Date.parse(row.updated_at) >= rewriteSince
-      )
-        return true;
-      return fingerprint
-        ? fingerprint.some((field) => existing[field] !== row[field])
-        : !isDeepStrictEqual(existing, row);
-    });
-    if (changed.length > 0) {
-      await writeStoreChanges(
-        changed.map((row) => ({
-          table: table.name,
-          id: getRowId(table, row),
-          row,
-        })),
-      );
-      const copies = await getStored(
-        table,
-        changed.map((row) => getRowId(table, row)),
-      );
-      for (const row of changed)
-        if (!isDeepStrictEqual(copies.get(getRowId(table, row)), row))
-          throw new Error(
-            `${table.name} row ${getRowId(table, row)} does not match the source.`,
-          );
-      written += changed.length;
-    }
-  };
   for (const row of sqlite
     .query(`select * from "${table.name}"`)
     .iterate() as IterableIterator<Row>) {
+    const changedAt = changeColumn ? row[changeColumn] : undefined;
+    if (typeof changedAt === "string" && (!newest || changedAt > newest))
+      newest = changedAt;
     batch.push(row);
     batchBytes += rowBytes(row);
     if (batch.length >= BATCH_SIZE || batchBytes >= BATCH_BYTES) await flush();
   }
   await flush();
-  return { total, written };
+  return { total, written, newest };
 }
 
 /** Tables the bot no longer uses are kept verbatim for reference. */
@@ -320,29 +325,33 @@ export async function migrateStore(
     const totals: Totals = {};
 
     if (mode === "precopy") {
-      const startedAt = Date.now();
+      const newest: Record<string, string> = {};
       for (const table of lazy) {
         await ensureStoreIndex(table);
-        const { total, written } = await syncLazyTable(sqlite, table);
-        log("pre-copied", table.name, { total, written });
-        totals[table.name] = total;
+        const result = await syncLazyTable(sqlite, table);
+        log("pre-copied", table.name, result);
+        totals[table.name] = result.total;
+        if (result.newest) newest[table.name] = result.newest;
       }
-      await putMeta(PRECOPY_ID, { started_at: startedAt, totals });
+      await putMeta(PRECOPY_ID, { newest, totals });
       return totals;
     }
 
-    const precopy = await getMeta<{ started_at: number }>(PRECOPY_ID);
-    const rewriteSince =
-      precopy === undefined
-        ? undefined
-        : precopy.started_at - PRECOPY_MARGIN_MS;
+    // Rows changed after the newest pre-copied change, with a margin for
+    // clock skew, are copied again; others are known to be unchanged.
+    const precopy = await getMeta<{ newest?: Record<string, string> }>(
+      PRECOPY_ID,
+    );
     for (const table of STORE_TABLES) {
       if (table.lazy) {
         await ensureStoreIndex(table);
+        const watermark = precopy?.newest?.[table.name];
         const { total, written } = await syncLazyTable(
           sqlite,
           table,
-          rewriteSince,
+          watermark
+            ? new Date(Date.parse(watermark) - PRECOPY_MARGIN_MS).toISOString()
+            : null,
         );
         const stored = await countIndex(storeIndexName(table.name));
         if (stored !== total)
