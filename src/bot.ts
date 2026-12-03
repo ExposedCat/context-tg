@@ -130,7 +130,7 @@ export function initBot(token: string, database: Database) {
   bot.api.config.use(createTelegramRateLimitRetryTransformer());
   bot.api.config.use(createEmojiPackTransformer(database, bot.api));
   bot.api.config.use(telemetryTransformer);
-  bot.api.config.use(createMessageIndexTransformer(database));
+  bot.api.config.use(createMessageIndexTransformer(database, bot.api));
   setIndexedTextMessageHandler(safelyMaybeSendAutomaticResponse);
 
   const i18n = new I18n<Context>({
@@ -200,7 +200,7 @@ export function initBot(token: string, database: Database) {
 
     await startScheduleDispatcher(database, bot.api);
     startCalendarWatchDispatcher(database, bot.api);
-    startMessageIndexDispatcher(database);
+    startMessageIndexDispatcher(database, bot.api);
     await bot.api.deleteWebhook();
 
     run(bot, {

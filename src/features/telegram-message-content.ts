@@ -162,7 +162,7 @@ export function getLargestPhoto(
   })[0];
 }
 
-function getImageMimeTypeFromFilename(filename: string | undefined) {
+export function getImageMimeTypeFromFilename(filename: string | undefined) {
   const extension = filename?.split(".").at(-1)?.toLocaleLowerCase();
 
   switch (extension) {

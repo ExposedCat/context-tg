@@ -10,9 +10,8 @@ const TEST_ENV = {
   LLM_BASE_URL: "https://llm.test/v1",
   LLM_API_KEY: "test",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test-embedding",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   SEARXNG_URL: "http://searxng.test:8080",
   QDRANT_URL: "https://qdrant.test",
 } as const;

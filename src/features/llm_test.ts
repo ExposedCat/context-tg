@@ -60,9 +60,8 @@ const TEST_ENV = {
   LLM_MAX_USER_INPUT_TOKENS: "5000",
   LLM_MAX_TOOL_CALLS: "12",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test-embedding",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   QDRANT_URL: "https://qdrant.test",
 } as const;
 
@@ -1868,9 +1867,6 @@ test("tool rounds continue past four and credit exhaustion is a normal tool fail
 
 test("search retries expose only the final result or exhausted error to the agent", async () => {
   setLlmDeploymentName("big", "test-model");
-  const embedding = Buffer.from(new Float32Array([1, 0]).buffer).toString(
-    "base64",
-  );
   const originalFetch = globalThis.fetch;
   try {
     for (const recover of [true, false]) {
@@ -1889,8 +1885,14 @@ test("search retries expose only the final result or exhausted error to the agen
           }
           return Response.json({ result: { payload_schema: {}, points: [] } });
         }
-        if (url.startsWith(TEST_ENV.EMBEDDER_BASE_URL)) {
-          return Response.json({ data: [{ index: 0, embedding }] });
+        if (
+          url ===
+          `https://api.cloudflare.com/client/v4/accounts/${TEST_ENV.CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/google/embeddinggemma-2`
+        ) {
+          return Response.json({
+            success: true,
+            result: { data: [{ index: 0, embedding: [1, 0] }] },
+          });
         }
         ok(url.startsWith(TEST_ENV.LLM_BASE_URL), `Unexpected request: ${url}`);
         requests.push(JSON.parse(String(init?.body)));

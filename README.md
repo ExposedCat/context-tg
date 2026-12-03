@@ -701,15 +701,13 @@ Qdrant is pinned in `compose.yml` because phrase matching requires Qdrant 1.15
 or newer. Before deploying over an older persistent Qdrant volume, take a
 snapshot and follow Qdrant's sequential minor-version upgrade guidance.
 
-Embeddings use their own `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY`, and
-`EMBEDDING_MODEL`. Set `FALLBACK_EMBEDDER_API_KEY` to retry provider failures with
-a second key, and optionally set `FALLBACK_EMBEDDER_BASE_URL` for a different
-endpoint serving the same embedding model. To move from
-Azure-hosted `text-embedding-3-small` to OpenAI, keep that same model and the
-default 1536 dimensions (the bot does not override `dimensions`). Existing
-vectors are expected to remain compatible; compare embeddings and search results
-before switching. Changing the underlying embedding model requires reindexing,
-even if its vectors have the same dimensions.
+Embeddings use Cloudflare Workers AI (`@cf/google/embeddinggemma-2`, 768
+dimensions) configured via `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
+Photos, image documents, rich-message images, and static stickers are
+downloaded from Telegram and embedded multimodally alongside any message text
+into the same vector space as search queries. Switching from an earlier
+embedding model requires pointing `QDRANT_COLLECTION` at a new collection or
+recreating and reindexing the existing collection.
 
 Existing messages gain lexical search when the payload index is created. The
 new `reply_to_message_id` payload is recorded only when a message is newly

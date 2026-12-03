@@ -3,9 +3,6 @@ import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { Api, Context as GrammyContext } from "grammy";
 import type { Context } from "../bot.ts";
 
-const TEST_EMBEDDING = Buffer.from(new Float32Array([1, 0]).buffer).toString(
-  "base64",
-);
 Bun.env.LLM_STREAMING = "false";
 const { chatComposer } = await import("./chat.ts");
 const { initDatabase } = await import("./database.ts");
@@ -102,8 +99,14 @@ async function fixture() {
     };
   };
   globalThis.fetch = (async (url, init) => {
-    if (String(url) === `${Bun.env.EMBEDDER_BASE_URL}/embeddings`) {
-      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
+    if (
+      String(url) ===
+      `https://api.cloudflare.com/client/v4/accounts/${Bun.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/google/embeddinggemma-2`
+    ) {
+      return Response.json({
+        success: true,
+        result: { data: [{ index: 0, embedding: [1, 0] }] },
+      });
     }
     if (String(url).startsWith(Bun.env.QDRANT_URL ?? "")) {
       return Response.json({ result: { payload_schema: {} } });

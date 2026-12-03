@@ -14,9 +14,8 @@ const TEST_ENV = {
   LLM_STREAMING: "false",
   LLM_MAX_USER_INPUT_TOKENS: "5000",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test-embedding",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   QDRANT_URL: "https://qdrant.test",
 } as const;
 

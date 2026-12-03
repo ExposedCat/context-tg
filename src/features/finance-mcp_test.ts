@@ -15,9 +15,8 @@ for (const [key, value] of Object.entries({
   LLM_API_KEY: "test",
   LLM_STREAMING: "false",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   QDRANT_URL: "https://qdrant.test",
 }))
   Bun.env[key] = value;

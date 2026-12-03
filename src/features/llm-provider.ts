@@ -10,7 +10,6 @@ import {
 
 type LlmCredentials = { baseURL: string; apiKey: string };
 type LlmFallbackOptions<T> = {
-  service?: "llm" | "embedder";
   operation: LlmProviderOperation;
   model?: string;
   signal?: AbortSignal;
@@ -116,7 +115,6 @@ function getFailureAttributes(error: unknown) {
 export async function withLlmFallback<T>(
   request: (fallback?: LlmCredentials) => Promise<T>,
   {
-    service = "llm",
     operation,
     model,
     signal,
@@ -131,7 +129,7 @@ export async function withLlmFallback<T>(
     credentials?: LlmCredentials,
   ): Promise<T> {
     const started = performance.now();
-    const attributes = { service, operation, model, api };
+    const attributes = { service: "llm" as const, operation, model, api };
     let response: T;
     try {
       response = await request(credentials);
@@ -139,7 +137,7 @@ export async function withLlmFallback<T>(
       const canceled = signal?.aborted === true;
       const fallback =
         api === "primary" && !canceled && shouldFallback(error)
-          ? getFallbackCredentials(service)
+          ? getFallbackCredentials()
           : undefined;
       emitLlmProviderAttempt({
         ...attributes,
@@ -150,7 +148,7 @@ export async function withLlmFallback<T>(
       });
       if (!fallback) throw error;
       logError("Retrying request with fallback credentials", {
-        service,
+        service: "llm",
         operation,
       });
       const mainFailure = { error };
@@ -182,17 +180,9 @@ export async function withLlmFallback<T>(
   }
 }
 
-function getFallbackCredentials(
-  service: "llm" | "embedder",
-): LlmCredentials | undefined {
-  const apiKey =
-    service === "embedder"
-      ? APP_ENV.FALLBACK_EMBEDDER_API_KEY
-      : APP_ENV.FALLBACK_LLM_API_KEY;
+function getFallbackCredentials(): LlmCredentials | undefined {
+  const apiKey = APP_ENV.FALLBACK_LLM_API_KEY;
   if (!apiKey) return undefined;
-  const baseURL =
-    service === "embedder"
-      ? (APP_ENV.FALLBACK_EMBEDDER_BASE_URL ?? APP_ENV.EMBEDDER_BASE_URL)
-      : (APP_ENV.FALLBACK_LLM_BASE_URL ?? APP_ENV.LLM_BASE_URL);
+  const baseURL = APP_ENV.FALLBACK_LLM_BASE_URL ?? APP_ENV.LLM_BASE_URL;
   return { baseURL, apiKey };
 }

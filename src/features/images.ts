@@ -335,7 +335,10 @@ export async function downloadTelegramImageDataUrl(
   const response = await fetch(getTelegramFileUrl(file.file_path), { signal });
 
   if (!response.ok) {
-    throw new Error(`Telegram image download failed: ${response.status}`);
+    throw Object.assign(
+      new Error(`Telegram image download failed: ${response.status}`),
+      { status: response.status },
+    );
   }
 
   const bytes = new Uint8Array(await response.arrayBuffer());

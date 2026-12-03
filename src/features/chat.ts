@@ -1854,22 +1854,28 @@ async function answerGuestQuery(
   if (messageId === undefined || result.type !== "article") return sent;
 
   const content = result.input_message_content;
-  await rememberTelegramMessage(ctx.database, {
-    message_id: messageId,
-    chat: { ...chat, id: chat.id, type: chat.type },
-    from: ctx.me,
-    date: Math.floor(Date.now() / 1_000),
-    reply_to_message: { message_id: message.message_id },
-    ...(topic !== undefined && {
-      message_thread_id: topic,
-      is_topic_message: true,
-    }),
-    ...("rich_message" in content
-      ? { rich_message: content.rich_message }
-      : {
-          text: "message_text" in content ? content.message_text : result.title,
-        }),
-  });
+  await rememberTelegramMessage(
+    ctx.database,
+    {
+      message_id: messageId,
+      chat: { ...chat, id: chat.id, type: chat.type },
+      from: ctx.me,
+      date: Math.floor(Date.now() / 1_000),
+      reply_to_message: { message_id: message.message_id },
+      ...(topic !== undefined && {
+        message_thread_id: topic,
+        is_topic_message: true,
+      }),
+      ...("rich_message" in content
+        ? { rich_message: content.rich_message }
+        : {
+            text:
+              "message_text" in content ? content.message_text : result.title,
+          }),
+    },
+    false,
+    ctx.api,
+  );
   return sent;
 }
 

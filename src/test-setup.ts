@@ -8,9 +8,8 @@ const defaults = {
   LLM_BASE_URL: "https://llm.test/v1",
   LLM_API_KEY: "test",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   QDRANT_URL: "https://qdrant.test",
 };
 for (const [key, value] of Object.entries(defaults)) Bun.env[key] ??= value;

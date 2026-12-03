@@ -4,9 +4,7 @@ import { Api, Context as GrammyContext, type Transformer } from "grammy";
 import type { MessageEntity } from "grammy/types";
 import type { Context } from "../bot.ts";
 
-const TEST_EMBEDDING = Buffer.from(new Float32Array([1, 0]).buffer).toString(
-  "base64",
-);
+const TEST_VECTOR = [1, 0];
 const TEST_ENV = {
   BOT_TOKEN: "test",
   ADMIN_ID: "1",
@@ -15,11 +13,11 @@ const TEST_ENV = {
   LLM_BASE_URL: "https://llm.test/v1",
   LLM_API_KEY: "test",
   KEENABLE_API_KEY: "test",
-  EMBEDDER_BASE_URL: "https://embedder.test/v1",
-  EMBEDDER_API_KEY: "test",
-  EMBEDDING_MODEL: "test-embedding",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  CLOUDFLARE_API_TOKEN: "test-cf-token",
   QDRANT_URL: "https://qdrant.test",
 } as const;
+const CF_EMBEDDING_URL = `https://api.cloudflare.com/client/v4/accounts/${TEST_ENV.CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/google/embeddinggemma-2`;
 
 for (const [name, value] of Object.entries(TEST_ENV)) {
   Bun.env[name] = value;
@@ -28,11 +26,14 @@ for (const [name, value] of Object.entries(TEST_ENV)) {
 const [
   { assembleMessageSearchWindows },
   {
+    CLOUDFLARE_EMBEDDING_MODEL,
     containsExactPhrase,
     createMessageIndexTransformer,
     formatRememberedMessageContent,
     fuseRankedMessageLists,
+    getCloudflareEmbeddingUrl,
     messagesComposer,
+    rememberTelegramMessage,
     setIndexedTextMessageHandler,
     waitForMessageIndexes,
   },
@@ -48,66 +49,434 @@ const [
 type MessageMetadata = import("./messages.ts").MessageMetadata;
 type MessageSearchResult = import("./messages.ts").MessageSearchResult;
 
-test("semantic search retries embeddings with the fallback key and the same model", async () => {
-  const { APP_ENV } = await import("./env.ts");
+function createCloudflareEmbeddingResponse(
+  vectors: number[][] = [TEST_VECTOR],
+  promptTokens = 12,
+) {
+  return Response.json({
+    success: true,
+    errors: [],
+    messages: [],
+    result: {
+      object: "list",
+      model: CLOUDFLARE_EMBEDDING_MODEL,
+      data: vectors.map((embedding, index) => ({
+        object: "embedding",
+        index,
+        embedding,
+      })),
+      usage: { prompt_tokens: promptTokens, total_tokens: promptTokens },
+    },
+  });
+}
+
+test("semantic search queries Cloudflare EmbeddingGemma 2 with search prefixes and degrades gracefully on error", async () => {
   const { search } = await import("./messages.ts");
   const originalFetch = globalThis.fetch;
-  const embedding = Buffer.from(new Float32Array([1, 0]).buffer).toString(
-    "base64",
-  );
-  const previousFallback = {
-    FALLBACK_EMBEDDER_API_KEY: APP_ENV.FALLBACK_EMBEDDER_API_KEY,
-    FALLBACK_EMBEDDER_BASE_URL: APP_ENV.FALLBACK_EMBEDDER_BASE_URL,
-  };
+  strictEqual(getCloudflareEmbeddingUrl(), CF_EMBEDDING_URL);
   try {
-    for (const baseURL of [undefined, "https://fallback-embedder.test/v1"]) {
-      Object.assign(APP_ENV, {
-        FALLBACK_EMBEDDER_API_KEY: "embedder-fallback-key",
-        FALLBACK_EMBEDDER_BASE_URL: baseURL,
-      });
-      const requests: { url: string; key: string | null; body: string }[] = [];
-      const searchVectors: number[][] = [];
-      globalThis.fetch = (async (input, init) => {
-        const url = String(input);
-        if (url.endsWith("/embeddings")) {
-          requests.push({
-            url,
-            key: new Headers(init?.headers).get("authorization"),
-            body: String(init?.body),
-          });
-          if (requests.length === 1) {
-            throw Object.assign(new TypeError("Connection reset"), {
-              code: "ECONNRESET",
-            });
-          }
-          return Response.json({ data: [{ index: 0, embedding }] });
-        }
-        ok(url.startsWith(TEST_ENV.QDRANT_URL));
-        if (url.endsWith("/points/search")) {
-          searchVectors.push(JSON.parse(String(init?.body)).vector);
-          return Response.json({ result: [] });
-        }
-        if (url.endsWith("/points/scroll")) {
-          return Response.json({ result: { points: [] } });
-        }
-        return Response.json({ result: { payload_schema: {} } });
-      }) as typeof fetch;
+    const requests: { url: string; key: string | null; body: unknown }[] = [];
+    const searchVectors: number[][] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url === CF_EMBEDDING_URL) {
+        requests.push({
+          url,
+          key: new Headers(init?.headers).get("authorization"),
+          body: JSON.parse(String(init?.body)),
+        });
+        return createCloudflareEmbeddingResponse([
+          [0.25, 0.75],
+          [0.5, 0.5],
+        ]);
+      }
+      ok(url.startsWith(TEST_ENV.QDRANT_URL));
+      if (url.endsWith("/points/search")) {
+        searchVectors.push(JSON.parse(String(init?.body)).vector);
+        return Response.json({ result: [] });
+      }
+      if (url.endsWith("/points/scroll")) {
+        return Response.json({ result: { points: [] } });
+      }
+      return Response.json({ result: { payload_schema: {} } });
+    }) as typeof fetch;
 
-      await search({ queries: ["test query"] });
-      strictEqual(requests.length, 2);
-      strictEqual(requests[0].url, `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`);
-      strictEqual(requests[0].key, `Bearer ${TEST_ENV.EMBEDDER_API_KEY}`);
-      strictEqual(JSON.parse(requests[0].body).model, TEST_ENV.EMBEDDING_MODEL);
-      deepStrictEqual(requests[1], {
-        url: `${baseURL ?? TEST_ENV.EMBEDDER_BASE_URL}/embeddings`,
-        key: "Bearer embedder-fallback-key",
-        body: requests[0].body,
-      });
-      deepStrictEqual(searchVectors, [[1, 0]]);
-    }
+    await search({ queries: ["sunset photo", "cat meme"] });
+    strictEqual(requests.length, 1);
+    strictEqual(requests[0].key, `Bearer ${TEST_ENV.CLOUDFLARE_API_TOKEN}`);
+    deepStrictEqual(requests[0].body, {
+      input: [
+        "task: search result | query: sunset photo",
+        "task: search result | query: cat meme",
+      ],
+    });
+    deepStrictEqual(searchVectors, [
+      [0.25, 0.75],
+      [0.5, 0.5],
+    ]);
+
+    let lexicalCalls = 0;
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url === CF_EMBEDDING_URL) {
+        return Response.json(
+          {
+            success: false,
+            errors: [{ code: 429, message: "Quota exceeded" }],
+          },
+          { status: 429 },
+        );
+      }
+      ok(url.startsWith(TEST_ENV.QDRANT_URL));
+      if (url.endsWith("/points/scroll")) {
+        lexicalCalls++;
+        return Response.json({ result: { points: [] } });
+      }
+      return Response.json({ result: { payload_schema: {} } });
+    }) as typeof fetch;
+
+    deepStrictEqual(await search({ queries: ["sunset photo"] }), []);
+    strictEqual(lexicalCalls, 1);
   } finally {
     globalThis.fetch = originalFetch;
-    Object.assign(APP_ENV, previousFallback);
+  }
+});
+
+test("photos, image documents, rich images, and static stickers are embedded multimodally via Cloudflare", async () => {
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const cfPayloads: Array<Record<string, unknown>> = [];
+  const points = new Map<
+    string,
+    { id: string; vector: unknown; payload: MessageMetadata }
+  >();
+  const filePaths = new Map<string, string>([
+    ["photo-large", "photos/sunset.jpg"],
+    ["photo-nocap", "photos/cat.jpg"],
+    ["doc-png", "documents/diagram.png"],
+    ["sticker-static", "stickers/wave.webp"],
+    ["rich-photo", "photos/chart.jpg"],
+    ["transient-photo", "photos/retry.jpg"],
+  ]);
+  const fileBytes = new Map<string, { bytes: number[]; contentType: string }>([
+    ["photos/sunset.jpg", { bytes: [1, 2, 3], contentType: "image/jpeg" }],
+    ["photos/cat.jpg", { bytes: [4, 5, 6], contentType: "image/jpeg" }],
+    ["documents/diagram.png", { bytes: [7, 8, 9], contentType: "image/png" }],
+    ["stickers/wave.webp", { bytes: [10, 11, 12], contentType: "image/webp" }],
+    ["photos/chart.jpg", { bytes: [13, 14, 15], contentType: "image/jpeg" }],
+  ]);
+  const downloadedFileIds: string[] = [];
+
+  const api = new Api("test");
+  api.config.use((async (_prev, method, payload) => {
+    if (method === "getFile") {
+      const fileId = String((payload as { file_id: string }).file_id);
+      downloadedFileIds.push(fileId);
+      if (fileId === "too-big-doc") {
+        return {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: file is too big",
+        };
+      }
+      const filePath = filePaths.get(fileId);
+      if (!filePath) {
+        return { ok: false, error_code: 404, description: "Not found" };
+      }
+      return {
+        ok: true,
+        result: {
+          file_id: fileId,
+          file_unique_id: fileId,
+          file_path: filePath,
+        },
+      };
+    }
+    if (method === "sendRichMessage") {
+      return {
+        ok: true,
+        result: {
+          message_id: 106,
+          date: 6,
+          chat: { id: -50, type: "supergroup", title: "Media" },
+          from: { id: 42, is_bot: true, first_name: "Laylo" },
+          rich_message: {
+            blocks: [
+              { type: "paragraph", text: "Generated chart" },
+              {
+                type: "photo",
+                photo: [{ file_id: "rich-photo", width: 800, height: 600 }],
+              },
+            ],
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected Telegram call: ${method}`);
+  }) as Transformer);
+  api.config.use(createMessageIndexTransformer(database, api));
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (
+      url.startsWith(`https://api.telegram.org/file/bot${TEST_ENV.BOT_TOKEN}/`)
+    ) {
+      const path = url.slice(
+        `https://api.telegram.org/file/bot${TEST_ENV.BOT_TOKEN}/`.length,
+      );
+      if (path === "photos/retry.jpg") {
+        return new Response("Temporary outage", { status: 503 });
+      }
+      const entry = fileBytes.get(path);
+      ok(entry, `Unexpected Telegram file download: ${path}`);
+      return new Response(new Uint8Array(entry.bytes), {
+        headers: { "content-type": entry.contentType },
+      });
+    }
+    if (url === CF_EMBEDDING_URL) {
+      cfPayloads.push(JSON.parse(String(init?.body)));
+      return createCloudflareEmbeddingResponse([TEST_VECTOR]);
+    }
+    ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (url.endsWith("/points?wait=true")) {
+      for (const point of body.points) points.set(point.id, point);
+    }
+    return Response.json({ result: { payload_schema: {} } });
+  }) as typeof fetch;
+
+  const chat = { id: -50, type: "supergroup" as const, title: "Media" };
+  const from = { id: 7, is_bot: false, first_name: "Alice" };
+
+  try {
+    // 1. Photo with caption -> strips tg:// placeholder, embeds text + largest photo.
+    await rememberTelegramMessage(
+      database,
+      {
+        message_id: 101,
+        date: 1,
+        chat,
+        from,
+        caption: "Sunset view",
+        photo: [
+          { file_id: "photo-small", width: 90, height: 90 },
+          { file_id: "photo-large", width: 1280, height: 720 },
+        ],
+      },
+      false,
+      api,
+    );
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual(cfPayloads[0], {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: Sunset view" },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/jpeg;base64,AQID" },
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    // 2. Photo without caption -> pure image embedding (no tg:// noise).
+    await rememberTelegramMessage(
+      database,
+      {
+        message_id: 102,
+        date: 2,
+        chat,
+        from,
+        photo: [{ file_id: "photo-nocap", width: 640, height: 480 }],
+      },
+      false,
+      api,
+    );
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual(cfPayloads[1], {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image_url",
+                image_url: { url: "data:image/jpeg;base64,BAUG" },
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    // 3. Image document (PNG).
+    await rememberTelegramMessage(
+      database,
+      {
+        message_id: 103,
+        date: 3,
+        chat,
+        from,
+        document: {
+          file_id: "doc-png",
+          file_name: "diagram.png",
+          mime_type: "image/png",
+        },
+      },
+      false,
+      api,
+    );
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual(cfPayloads[2], {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image_url",
+                image_url: { url: "data:image/png;base64,BwgJ" },
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    // 4. Static WebP sticker -> embedded multimodally alongside emoji marker.
+    await rememberTelegramMessage(
+      database,
+      {
+        message_id: 104,
+        date: 4,
+        chat,
+        from,
+        sticker: {
+          file_id: "sticker-static",
+          emoji: "👋",
+          is_animated: false,
+          is_video: false,
+        },
+      },
+      false,
+      api,
+    );
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual(cfPayloads[3], {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: [sticker 👋]" },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/webp;base64,CgsM" },
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    // 5. Animated sticker -> not downloaded as image; text-only embedding.
+    await rememberTelegramMessage(
+      database,
+      {
+        message_id: 105,
+        date: 5,
+        chat,
+        from,
+        sticker: {
+          file_id: "sticker-animated",
+          emoji: "🎉",
+          is_animated: true,
+          is_video: false,
+        },
+      },
+      false,
+      api,
+    );
+    await waitForMessageIndexes(database, chat.id);
+    ok(!downloadedFileIds.includes("sticker-animated"));
+    deepStrictEqual(cfPayloads[4], {
+      input: ["title: none | text: Alice: [sticker 🎉]"],
+    });
+
+    // 6. Bot-sent rich message with photo via createMessageIndexTransformer.
+    await api.sendRichMessage(chat.id, { markdown: "Generated chart" });
+    await waitForMessageIndexes(database, chat.id);
+    deepStrictEqual(cfPayloads[5], {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Laylo: Generated chart" },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/jpeg;base64,DQ4P" },
+              },
+            ],
+          },
+        ],
+      ],
+    });
+
+    // 7. Permanent Telegram 400 (file too big) falls back to text embedding and clears retry.
+    const permanent = await rememberTelegramMessage(
+      database,
+      {
+        message_id: 107,
+        date: 7,
+        chat,
+        from,
+        caption: "Huge render",
+        document: {
+          file_id: "too-big-doc",
+          file_name: "huge.png",
+          mime_type: "image/png",
+        },
+      },
+      false,
+      api,
+    );
+    strictEqual(await permanent?.indexed, true);
+    ok(
+      typeof cfPayloads[6]?.input === "object" &&
+        Array.isArray(cfPayloads[6].input) &&
+        String(cfPayloads[6].input[0]).includes("Huge render"),
+    );
+
+    // 8. Transient Telegram 503 download error writes text-only point and queues retry.
+    const transient = await rememberTelegramMessage(
+      database,
+      {
+        message_id: 108,
+        date: 8,
+        chat,
+        from,
+        photo: [{ file_id: "transient-photo", width: 400, height: 300 }],
+      },
+      false,
+      api,
+    );
+    strictEqual(await transient?.indexed, false);
+    const pendingRow = await database
+      .selectFrom("message_journal")
+      .select("next_attempt_at")
+      .where("chat_id", "=", chat.id)
+      .where("message_id", "=", 108)
+      .executeTakeFirst();
+    ok(typeof pendingRow?.next_attempt_at === "number");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await database.destroy();
   }
 });
 
@@ -120,9 +489,9 @@ test("slash commands are indexed and reindexed without triggering automatic resp
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`) {
+    if (url === CF_EMBEDDING_URL) {
       embedded.push(...body.input);
-      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
+      return createCloudflareEmbeddingResponse();
     }
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
     if (url.endsWith("/points?wait=true")) {
@@ -216,7 +585,7 @@ test("slash commands are indexed and reindexed without triggering automatic resp
       strictEqual(indexed.length, index + 1);
       const expected = entry.expectedText ?? entry.text ?? entry.caption;
       strictEqual(indexed[index].text, expected);
-      strictEqual(embedded[index], `User: ${expected}`);
+      strictEqual(embedded[index], `title: none | text: User: ${expected}`);
     }
     strictEqual(nextCalls, cases.length);
     strictEqual(embedded.length, cases.length);
@@ -238,8 +607,8 @@ test("indexing preserves ordinary group reply parents and scopes only real topic
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`) {
-      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
+    if (url === CF_EMBEDDING_URL) {
+      return createCloudflareEmbeddingResponse();
     }
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
     if (url.endsWith("/points?wait=true")) indexed.push(body.points[0].payload);
@@ -520,13 +889,14 @@ test("Telegram sends and edits appear in history and search, including rich imag
   let qdrantReadsAvailable = true;
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
-    if (url.endsWith("/embeddings")) {
+    if (url === CF_EMBEDDING_URL) {
       return embeddingsAvailable
-        ? Response.json({
-            data: [{ index: 0, embedding: TEST_EMBEDDING }],
-          })
+        ? createCloudflareEmbeddingResponse()
         : Response.json(
-            { error: { message: "No embeddings today" } },
+            {
+              success: false,
+              errors: [{ code: 400, message: "No embeddings today" }],
+            },
             { status: 400 },
           );
     }
@@ -794,8 +1164,7 @@ test("forum General topic history excludes other topics unless the whole chat is
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === `${TEST_ENV.EMBEDDER_BASE_URL}/embeddings`)
-      return Response.json({ data: [{ index: 0, embedding: TEST_EMBEDDING }] });
+    if (url === CF_EMBEDDING_URL) return createCloudflareEmbeddingResponse();
     ok(url.startsWith(TEST_ENV.QDRANT_URL), `Unexpected request: ${url}`);
     if (body?.filter) filters.push(body.filter);
     if (url.endsWith("/points/search"))

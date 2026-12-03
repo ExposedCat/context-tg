@@ -1,13 +1,16 @@
 import { createDebug } from "@grammyjs/debug";
-import { Composer, type Transformer } from "grammy";
-import OpenAI from "openai";
+import { type Api, Composer, type Transformer } from "grammy";
 import type { Context } from "../bot.ts";
 import { delay, throwIfAborted } from "../utils/async.ts";
 import { parseDanbooruOptions } from "./danbooru-options.ts";
 import type { Database } from "./database.ts";
 import { APP_ENV } from "./env.ts";
-import { formatImageMarkdown, saveImageFileId } from "./images.ts";
-import { fetchLlmProvider, withLlmFallback } from "./llm-provider.ts";
+import {
+  downloadTelegramImageDataUrl,
+  formatImageMarkdown,
+  saveImageFileId,
+  stripRichMessageImages,
+} from "./images.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import {
   getDueMessageIndexes,
@@ -17,6 +20,7 @@ import {
 } from "./message-journal.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
 import {
+  getImageMimeTypeFromFilename,
   getLargestPhoto,
   getMessageImageAttachments,
   getRichMessageText,
@@ -25,6 +29,7 @@ import {
   type TelegramDocument,
   type TelegramRichMessage,
 } from "./telegram-message-content.ts";
+import { emitLlmProviderAttempt } from "./telemetry.ts";
 
 const ATTACHMENT_KEYS = [
   "animation",
@@ -83,7 +88,10 @@ type RememberedMessage = Partial<
   photo?: PhotoSize[];
   document?: TelegramDocument;
   sticker?: {
+    file_id?: string;
     emoji?: string;
+    is_animated?: boolean;
+    is_video?: boolean;
   };
   via_bot?: Sender;
   forward_origin?: ForwardOrigin;
@@ -220,11 +228,19 @@ type QdrantCollectionInfo = {
 const logDebug = createDebug("app:messages:debug");
 const logError = createDebug("app:messages:error");
 
+export const CLOUDFLARE_EMBEDDING_MODEL = "@cf/google/embeddinggemma-2";
 const DEFAULT_SEARCH_LIMIT = 20;
 const RRF_RANK_CONSTANT = 60;
-const MESSAGE_INDEX_TIMEOUT_MS = 10_000;
+const MESSAGE_INDEX_TIMEOUT_MS = 15_000;
 const MESSAGE_INDEX_RETRY_MS = 30_000;
 const MESSAGE_INDEX_RETRY_BATCH_SIZE = 16;
+const MAX_EMBEDDED_IMAGES_PER_MESSAGE = 10;
+const EMBEDDABLE_IMAGE_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
 const QDRANT_READ_RETRY_DELAYS_MS = [100, 200, 400] as const;
 const QDRANT_TRANSIENT_ERROR_CODES = new Set([
   "ECONNRESET",
@@ -494,41 +510,182 @@ async function setupQdrant(vectorSize: number): Promise<void> {
   return setupPromise;
 }
 
-async function embed(
-  texts: string[],
-  signal?: AbortSignal,
-): Promise<number[][]> {
-  const input = texts.map((text) => text.trim()).filter(Boolean);
+type CloudflareEmbeddingContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
 
-  if (input.length === 0) {
-    return [];
+type CloudflareEmbeddingMessage = {
+  role: "user";
+  content: string | CloudflareEmbeddingContentPart[];
+};
+
+type CloudflareEmbeddingRequest =
+  | { input: string[] }
+  | { messages: CloudflareEmbeddingMessage[][] };
+
+type CloudflareEmbeddingItem = {
+  index?: number;
+  embedding?: unknown;
+};
+
+type CloudflareEmbeddingPayload = {
+  data?: CloudflareEmbeddingItem[];
+  usage?: {
+    prompt_tokens?: number;
+    total_tokens?: number;
+  };
+};
+
+type CloudflareEmbeddingEnvelope = CloudflareEmbeddingPayload & {
+  success?: boolean;
+  result?: CloudflareEmbeddingPayload;
+  errors?: Array<{ code?: number | string; message?: string }>;
+};
+
+export function getCloudflareEmbeddingUrl(): string {
+  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+    APP_ENV.CLOUDFLARE_ACCOUNT_ID,
+  )}/ai/run/${CLOUDFLARE_EMBEDDING_MODEL}`;
+}
+
+function getEmbeddingFailureAttributes(error: unknown) {
+  const detail = isRecord(error) ? error : {};
+  const status = typeof detail.status === "number" ? detail.status : undefined;
+  const cause = isRecord(detail.cause) ? detail.cause : undefined;
+  const rawCode = detail.code ?? cause?.code;
+  const code = typeof rawCode === "number" ? String(rawCode) : rawCode;
+  return {
+    ...(status !== undefined && { http_status: status }),
+    error_code:
+      typeof code === "string" && /^[\w-]{1,64}$/.test(code)
+        ? code
+        : error instanceof TypeError
+          ? "connection_error"
+          : "unknown",
+  };
+}
+
+function extractCloudflareVectors(envelope: CloudflareEmbeddingEnvelope): {
+  vectors: number[][];
+  inputTokens?: number;
+} {
+  if (envelope.success === false) {
+    const firstError = envelope.errors?.[0];
+    throw Object.assign(
+      new Error(
+        firstError?.message ?? "Cloudflare Workers AI embedding request failed",
+      ),
+      firstError?.code !== undefined ? { code: firstError.code } : {},
+    );
   }
 
-  const client = new OpenAI({
-    apiKey: APP_ENV.EMBEDDER_API_KEY,
-    baseURL: APP_ENV.EMBEDDER_BASE_URL,
-    fetch: fetchLlmProvider,
-    maxRetries: APP_ENV.FALLBACK_EMBEDDER_API_KEY ? 0 : undefined,
-  });
-  const request = { model: APP_ENV.EMBEDDING_MODEL, input };
-  const response = await withLlmFallback(
-    (fallback) =>
-      (fallback ? client.withOptions(fallback) : client).embeddings.create(
-        request,
-        { signal },
-      ),
-    {
-      service: "embedder",
-      operation: "embedding",
-      model: request.model,
-      signal,
-      getResultTelemetry: (response) =>
-        response.usage && { input_tokens: response.usage.prompt_tokens },
-    },
-  );
-  const vectors = response.data.map((item) => item.embedding);
-  const firstVector = vectors[0];
+  const payload = isRecord(envelope.result) ? envelope.result : envelope;
+  const items = Array.isArray(payload.data) ? payload.data : [];
+  const ordered = items
+    .map((item, fallbackIndex) => ({
+      index: typeof item.index === "number" ? item.index : fallbackIndex,
+      embedding: item.embedding,
+    }))
+    .sort((left, right) => left.index - right.index);
 
+  const vectors: number[][] = [];
+  for (const item of ordered) {
+    if (
+      !Array.isArray(item.embedding) ||
+      item.embedding.length === 0 ||
+      !item.embedding.every(
+        (value): value is number =>
+          typeof value === "number" && Number.isFinite(value),
+      )
+    ) {
+      throw Object.assign(
+        new Error("Cloudflare Workers AI returned an invalid embedding vector"),
+        { code: "invalid_embedding" },
+      );
+    }
+    vectors.push(item.embedding);
+  }
+
+  const inputTokens =
+    typeof payload.usage?.prompt_tokens === "number"
+      ? payload.usage.prompt_tokens
+      : typeof payload.usage?.total_tokens === "number"
+        ? payload.usage.total_tokens
+        : undefined;
+
+  return { vectors, inputTokens };
+}
+
+async function requestCloudflareEmbeddings(
+  request: CloudflareEmbeddingRequest,
+  signal?: AbortSignal,
+): Promise<number[][]> {
+  const started = performance.now();
+  const baseAttributes = {
+    service: "embedder" as const,
+    operation: "embedding" as const,
+    model: CLOUDFLARE_EMBEDDING_MODEL,
+    api: "primary" as const,
+    will_use_fallback: false,
+  };
+
+  let vectors: number[][];
+  let inputTokens: number | undefined;
+  try {
+    const response = await fetch(getCloudflareEmbeddingUrl(), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${APP_ENV.CLOUDFLARE_API_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(request),
+      signal,
+    });
+
+    if (!response.ok) {
+      const bodyText = await response.text();
+      let errorCode: number | string | undefined;
+      let errorMessage = bodyText;
+      try {
+        const parsed = JSON.parse(bodyText) as CloudflareEmbeddingEnvelope;
+        const firstError = parsed.errors?.[0];
+        if (firstError?.code !== undefined) errorCode = firstError.code;
+        if (firstError?.message) errorMessage = firstError.message;
+      } catch {
+        // Non-JSON error body; keep raw text.
+      }
+      throw Object.assign(
+        new Error(
+          `Cloudflare embedding request failed: ${response.status} ${errorMessage}`.trim(),
+        ),
+        {
+          status: response.status,
+          ...(errorCode !== undefined ? { code: errorCode } : {}),
+        },
+      );
+    }
+
+    const envelope = (await response.json()) as CloudflareEmbeddingEnvelope;
+    ({ vectors, inputTokens } = extractCloudflareVectors(envelope));
+  } catch (error) {
+    const canceled = signal?.aborted === true;
+    emitLlmProviderAttempt({
+      ...baseAttributes,
+      outcome: canceled ? "canceled" : "failed",
+      duration_ms: performance.now() - started,
+      ...(canceled ? {} : getEmbeddingFailureAttributes(error)),
+    });
+    throw error;
+  }
+
+  emitLlmProviderAttempt({
+    ...baseAttributes,
+    outcome: "success",
+    duration_ms: performance.now() - started,
+    ...(inputTokens !== undefined ? { input_tokens: inputTokens } : {}),
+  });
+
+  const firstVector = vectors[0];
   if (!firstVector?.length) {
     return [];
   }
@@ -538,9 +695,131 @@ async function embed(
   return vectors;
 }
 
-async function embedForHistory(texts: string[]): Promise<number[][]> {
+function getEmbeddableImageMimeType(
+  media: RememberedMedia,
+): string | undefined {
+  if (media.type === "photo") {
+    return "image/jpeg";
+  }
+
+  if (media.type === "sticker") {
+    const mimeType = media.mime_type?.toLocaleLowerCase();
+    return mimeType && EMBEDDABLE_IMAGE_MIME_TYPES.has(mimeType)
+      ? mimeType
+      : undefined;
+  }
+
+  if (media.type === "document") {
+    const mimeType = (
+      media.mime_type ?? getImageMimeTypeFromFilename(media.name)
+    )?.toLocaleLowerCase();
+    return mimeType && EMBEDDABLE_IMAGE_MIME_TYPES.has(mimeType)
+      ? mimeType
+      : undefined;
+  }
+
+  return undefined;
+}
+
+function getEmbeddableImageAttachments(
+  media: readonly RememberedMedia[] | undefined,
+): Array<{ fileId: string; mimeType: string }> {
+  if (!media?.length) return [];
+
+  const seen = new Set<string>();
+  const attachments: Array<{ fileId: string; mimeType: string }> = [];
+  for (const item of media) {
+    if (!item.file_id || seen.has(item.file_id)) continue;
+    const mimeType = getEmbeddableImageMimeType(item);
+    if (!mimeType) continue;
+    seen.add(item.file_id);
+    attachments.push({ fileId: item.file_id, mimeType });
+    if (attachments.length >= MAX_EMBEDDED_IMAGES_PER_MESSAGE) break;
+  }
+  return attachments;
+}
+
+function isPermanentImageDownloadError(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const status =
+    typeof error.error_code === "number"
+      ? error.error_code
+      : typeof error.status === "number"
+        ? error.status
+        : undefined;
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 429
+  );
+}
+
+function getDataUrlMimeType(dataUrl: string): string | undefined {
+  const match = /^data:([^;]+);base64,/i.exec(dataUrl);
+  return match?.[1]?.toLocaleLowerCase();
+}
+
+async function downloadMessageImagesForEmbedding(
+  media: readonly RememberedMedia[] | undefined,
+  api: Api | undefined,
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (!api) return [];
+  const attachments = getEmbeddableImageAttachments(media);
+  if (attachments.length === 0) return [];
+
+  const results = await Promise.all(
+    attachments.map(async ({ fileId, mimeType }) => {
+      try {
+        const dataUrl = await downloadTelegramImageDataUrl(
+          api,
+          fileId,
+          mimeType,
+          signal,
+        );
+        const actualMime = getDataUrlMimeType(dataUrl);
+        if (!actualMime || !EMBEDDABLE_IMAGE_MIME_TYPES.has(actualMime)) {
+          logDebug("Skipping image with unsupported MIME type for embedding", {
+            fileId,
+            actualMime,
+          });
+          return undefined;
+        }
+        return dataUrl;
+      } catch (error) {
+        if (isPermanentImageDownloadError(error)) {
+          logDebug("Skipping unavailable Telegram image for embedding", {
+            fileId,
+            error,
+          });
+          return undefined;
+        }
+        throw error;
+      }
+    }),
+  );
+
+  return results.filter((dataUrl): dataUrl is string => dataUrl !== undefined);
+}
+
+async function embedQueriesForSearch(queries: string[]): Promise<number[][]> {
+  const input = queries
+    .map((query) => query.trim())
+    .filter(Boolean)
+    .map((query) => `task: search result | query: ${query}`);
+
+  if (input.length === 0) {
+    return [];
+  }
+
   try {
-    return await embed(texts, AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS));
+    const vectors = await requestCloudflareEmbeddings(
+      { input },
+      AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS),
+    );
+    return vectors;
   } catch (error) {
     logError(
       "Message embeddings unavailable; using text-only indexing or search",
@@ -549,6 +828,59 @@ async function embedForHistory(texts: string[]): Promise<number[][]> {
       },
     );
     return [];
+  }
+}
+
+async function embedMessageForHistory(
+  payload: MessageMetadata,
+  api?: Api,
+): Promise<number[] | undefined> {
+  const signal = AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS);
+  try {
+    const imageDataUrls = await downloadMessageImagesForEmbedding(
+      payload.media,
+      api,
+      signal,
+    );
+
+    if (imageDataUrls.length > 0) {
+      const cleanText = stripRichMessageImages(payload.text).trim();
+      const content: CloudflareEmbeddingContentPart[] = [
+        ...(cleanText
+          ? [
+              {
+                type: "text" as const,
+                text: `${payload.sender_name}: ${cleanText}`,
+              },
+            ]
+          : []),
+        ...imageDataUrls.map((url) => ({
+          type: "image_url" as const,
+          image_url: { url },
+        })),
+      ];
+      const vectors = await requestCloudflareEmbeddings(
+        { messages: [[{ role: "user", content }]] },
+        signal,
+      );
+      return vectors[0];
+    }
+
+    const text = `${payload.sender_name}: ${payload.text}`.trim();
+    if (!text) return undefined;
+    const vectors = await requestCloudflareEmbeddings(
+      { input: [`title: none | text: ${text}`] },
+      signal,
+    );
+    return vectors[0];
+  } catch (error) {
+    logError(
+      "Message embeddings unavailable; using text-only indexing or search",
+      {
+        error,
+      },
+    );
+    return undefined;
   }
 }
 
@@ -663,15 +995,19 @@ function getAttachment(
   const file = Array.isArray(value) ? getLargestPhoto(value) : value;
   const details = isRecord(file) ? file : {};
   const name = details.file_name ?? details.title ?? details.emoji;
+  const mimeType =
+    typeof details.mime_type === "string"
+      ? details.mime_type
+      : type === "sticker" && !details.is_animated && !details.is_video
+        ? "image/webp"
+        : undefined;
   return {
     type,
     ...(typeof name === "string" ? { name } : {}),
     ...(typeof details.file_id === "string"
       ? { file_id: details.file_id }
       : {}),
-    ...(typeof details.mime_type === "string"
-      ? { mime_type: details.mime_type }
-      : {}),
+    ...(mimeType !== undefined ? { mime_type: mimeType } : {}),
     ...(typeof details.duration === "number"
       ? { duration: details.duration }
       : {}),
@@ -814,6 +1150,7 @@ async function indexMessage(
   chatId: number,
   messageId: number,
   payload: MessageMetadata | null,
+  api?: Api,
 ): Promise<boolean> {
   const id = await getPointId(chatId, messageId);
   if (!payload) {
@@ -828,10 +1165,7 @@ async function indexMessage(
     return true;
   }
 
-  const vectors = await embedForHistory([
-    `${payload.sender_name}: ${payload.text}`,
-  ]);
-  const vector = vectors[0];
+  const vector = await embedMessageForHistory(payload, api);
   if (!vector && !(await ensureMessagePayloadIndexes())) return false;
 
   await qdrantRequest(getCollectionPath("/points?wait=true"), {
@@ -1036,7 +1370,7 @@ export async function search(
       (options.exactPhrases ?? []).map((query) => query.trim()).filter(Boolean),
     ),
   ];
-  const vectors = await embedForHistory(queries);
+  const vectors = await embedQueriesForSearch(queries);
   if (
     vectors.length === 0 &&
     (queries.length > 0 || exactPhrases.length > 0) &&
@@ -1087,6 +1421,7 @@ function queueMessageIndex(
   database: Database,
   chatId: number,
   messageId: number,
+  api?: Api,
 ): Promise<boolean> {
   const indexes = getActiveMessageIndexes(database);
   const key = `${chatId}:${messageId}`;
@@ -1101,7 +1436,7 @@ function queueMessageIndex(
         const payload = row.payload
           ? (JSON.parse(row.payload) as MessageMetadata)
           : null;
-        indexed = await indexMessage(chatId, messageId, payload);
+        indexed = await indexMessage(chatId, messageId, payload, api);
       } catch (error) {
         logError("Failed to index Telegram message; will retry", {
           chatId,
@@ -1146,7 +1481,10 @@ export async function waitForMessageIndexes(
   );
 }
 
-export function startMessageIndexDispatcher(database: Database): void {
+export function startMessageIndexDispatcher(
+  database: Database,
+  api?: Api,
+): void {
   let running = false;
   const retryPending = async () => {
     if (running) return;
@@ -1161,7 +1499,7 @@ export function startMessageIndexDispatcher(database: Database): void {
         due.flatMap(({ chat_id, message_id }) =>
           indexes.has(`${chat_id}:${message_id}`)
             ? []
-            : [queueMessageIndex(database, chat_id, message_id)],
+            : [queueMessageIndex(database, chat_id, message_id, api)],
         ),
       );
     } catch (error) {
@@ -1197,6 +1535,7 @@ export async function rememberTelegramMessage(
   database: Database,
   message: RememberedMessage,
   fromReply = false,
+  api?: Api,
 ): Promise<RecordedMessage | undefined> {
   if (!isChatMessage(message)) return undefined;
   // Capture receipt order before resolving attachments, which can finish out
@@ -1216,7 +1555,9 @@ export async function rememberTelegramMessage(
       observedAt,
     );
     if (!saved) return undefined;
-    return { indexed: queueMessageIndex(database, chatId, message.message_id) };
+    return {
+      indexed: queueMessageIndex(database, chatId, message.message_id, api),
+    };
   } catch (error) {
     logError("Failed to persist Telegram message", {
       chatId,
@@ -1246,7 +1587,10 @@ async function forgetTelegramMessage(
   }
 }
 
-export function createMessageIndexTransformer(database: Database): Transformer {
+export function createMessageIndexTransformer(
+  database: Database,
+  api?: Api,
+): Transformer {
   return async (prev, method, payload, signal) => {
     const response = await prev(method, payload, signal);
     const args: unknown = payload;
@@ -1290,17 +1634,22 @@ export function createMessageIndexTransformer(database: Database): Transformer {
           message.caption !== undefined ||
           message.rich_message !== undefined;
         return [
-          rememberTelegramMessage(database, {
-            ...message,
-            ...(typeof requestedTopic === "number" && {
-              message_thread_id: message.message_thread_id ?? requestedTopic,
-              is_topic_message: true,
-            }),
-            ...(!hasReturnedContent &&
-              isRecord(args.rich_message) && {
-                rich_message: args.rich_message,
+          rememberTelegramMessage(
+            database,
+            {
+              ...message,
+              ...(typeof requestedTopic === "number" && {
+                message_thread_id: message.message_thread_id ?? requestedTopic,
+                is_topic_message: true,
               }),
-          }),
+              ...(!hasReturnedContent &&
+                isRecord(args.rich_message) && {
+                  rich_message: args.rich_message,
+                }),
+            },
+            false,
+            api,
+          ),
         ];
       }),
     );
@@ -1322,12 +1671,17 @@ export async function rememberIncomingMessages(
       : undefined);
   if (!message) return undefined;
 
-  const recorded = rememberTelegramMessage(ctx.database, message);
+  const recorded = rememberTelegramMessage(
+    ctx.database,
+    message,
+    false,
+    ctx.api,
+  );
   const reply = message.reply_to_message;
   // Recover older messages as Telegram exposes them. The reply snapshot can
   // omit information such as its own parent, so keep any existing record.
   if (reply?.chat?.id === message.chat.id) {
-    await rememberTelegramMessage(ctx.database, reply, true);
+    await rememberTelegramMessage(ctx.database, reply, true, ctx.api);
   }
   return recorded;
 }
