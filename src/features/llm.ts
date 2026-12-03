@@ -24,6 +24,10 @@ import {
   type FinanceToolName,
   isFinanceToolName,
 } from "./finance-mcp.ts";
+import {
+  prepareHtmlVisualPlots,
+  stripRichMarkdownPlots,
+} from "./html-visuals.ts";
 import { LlmToolBudget, limitToolOutput } from "./llm-budget.ts";
 import {
   getLlmResponseInputItems,
@@ -37,7 +41,10 @@ import {
   getReasoningEffort,
   type ReasoningSetting,
 } from "./llm-models.ts";
-import { formatPromptMessageXml } from "./llm-prompt.ts";
+import {
+  formatPromptMessageXml,
+  formatSystemPromptMessageXml,
+} from "./llm-prompt.ts";
 import {
   carryMainProviderFailure,
   fetchLlmProvider,
@@ -172,6 +179,7 @@ export type LlmProgress = {
 
 export type LlmRequestOptions = {
   steering?: LlmSteering;
+  preparePlots?: boolean;
   textCredits?: TextCreditCharge;
   toolBudget?: LlmToolBudget;
   onStreamEvent?: (
@@ -245,6 +253,7 @@ export type LlmToolError = {
 export type LlmResponse = {
   response_id?: string;
   response?: string;
+  expandedPlots?: ReadonlyMap<string, string>;
   ignored?: boolean;
   replyMessageId?: number | null;
   generatedImageIds: string[];
@@ -287,6 +296,7 @@ const logDebug = createDebug("app:llm:debug");
 const logError = createDebug("app:llm:error");
 const MAX_LLM_RETRIES = 10;
 const MAX_EMPTY_RESPONSE_RETRIES = 2;
+const MAX_PLOT_CORRECTIONS = 3;
 const LLM_TRANSPORT_RETRY_DELAY_MS = 1000;
 const LLM_TRANSPORT_MAX_RETRY_DELAY_MS = 4000;
 const LLM_RATE_LIMIT_RETRY_DELAY_MS = 3000;
@@ -323,6 +333,7 @@ type LlmRequestState = {
   calendarMcp?: CalendarMcpTools;
   lastResponseId?: string;
   replyMessageId?: number | null;
+  expandedPlots?: ReadonlyMap<string, string>;
   inputItems: ResponseInputItem[];
   contextTokens?: number;
   memoryState?: ConversationMemory;
@@ -2183,6 +2194,7 @@ async function createLlmResponse(
     response: ApiResponse,
     input: ResponseInputItem[],
   ) => Promise<void>,
+  allowCompaction = true,
 ): Promise<ApiResponse> {
   throwIfAborted(signal);
   const toolDefinitions = getToolDefinitions(tools, financeMcp, calendarMcp);
@@ -2201,8 +2213,9 @@ async function createLlmResponse(
       tool_choice: toolDefinitions.length > 0 ? "auto" : undefined,
       store: false,
       context_management:
-        APP_ENV.LLM_STREAMING &&
-        usesNativeSteering(getConfiguredDeploymentName(model), steering)
+        !allowCompaction ||
+        (APP_ENV.LLM_STREAMING &&
+          usesNativeSteering(getConfiguredDeploymentName(model), steering))
           ? undefined
           : [
               {
@@ -2226,6 +2239,96 @@ async function createLlmResponse(
     steering,
     onContinuation,
   );
+}
+
+function withoutResponsePlots(response: ApiResponse): ApiResponse {
+  const draft = getResponseText(response) ?? "";
+  const text = stripRichMarkdownPlots(draft);
+  if (text === draft) return response;
+
+  const outputText = text.trim() || "I don't have an answer to share.";
+  return {
+    ...response,
+    output_text: outputText,
+    output: [
+      {
+        type: "message",
+        id: `msg-local-${crypto.randomUUID()}`,
+        role: "assistant",
+        phase: "final_answer",
+        status: "completed",
+        content: [
+          {
+            type: "output_text",
+            text: outputText,
+            annotations: [],
+            logprobs: [],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function repairResponsePlots(
+  initialResponse: ApiResponse,
+  state: LlmRequestState,
+  options: LlmRequestOptions,
+  revise: (input: LlmApiInput) => Promise<ApiResponse>,
+): Promise<ApiResponse> {
+  let response = initialResponse;
+  state.expandedPlots = undefined;
+
+  for (let failures = 1; ; failures++) {
+    const draft = getResponseText(response) ?? "";
+    const { expandedPlots, errors } = await prepareHtmlVisualPlots(
+      draft,
+      options.signal,
+    );
+    if (errors.length === 0) {
+      state.expandedPlots = expandedPlots.size ? expandedPlots : undefined;
+      return response;
+    }
+
+    if (state.creditExhausted) return withoutResponsePlots(response);
+
+    const allowPlots = failures <= MAX_PLOT_CORRECTIONS;
+    const instruction = allowPlots
+      ? "correct your response"
+      : "do not send a plot anymore";
+    const notice = `Failed to send message: System Error: ${errors.join("\n")}. This error is only visible to you, please ${instruction} and send it again without mentioning the error`;
+    try {
+      const revision = await revise([
+        { type: "message", role: "assistant", content: draft },
+        ...createInputMessages(formatSystemPromptMessageXml(notice)),
+      ]);
+      throwIfAborted(options.signal);
+      if (creditLimitedResponses.has(revision)) {
+        state.creditExhausted = true;
+        return withoutResponsePlots(response);
+      }
+      if (
+        getResponseError(revision) ||
+        getFunctionToolCalls(revision).length > 0
+      ) {
+        return withoutResponsePlots(response);
+      }
+      // Private revision input must never flow into the replay history, even
+      // indirectly through a reasoning item, compaction, or commentary.
+      response = {
+        ...revision,
+        output_text: getResponseText(revision) ?? "",
+        output: revision.output.filter(
+          (item) => item.type === "message" && item.phase !== "commentary",
+        ),
+      };
+    } catch (error) {
+      throwIfAborted(options.signal);
+      logError("Plot revision request failed", { error });
+      return withoutResponsePlots(response);
+    }
+    if (!allowPlots) return withoutResponsePlots(response);
+  }
 }
 
 async function createLlmResponseWithRetries(
@@ -2304,7 +2407,7 @@ async function createLlmResponseWithRetries(
           state.contextTokens = undefined;
         }
       }
-      const response = await createLlmResponse(
+      let response = await createLlmResponse(
         client,
         currentInput,
         creditWrapUp || state.toolBudget.exhausted ? [] : tools,
@@ -2374,6 +2477,35 @@ async function createLlmResponseWithRetries(
       }
 
       const functionCalls = getFunctionToolCalls(response);
+      if (options.preparePlots && functionCalls.length === 0) {
+        response = await repairResponsePlots(
+          response,
+          state,
+          options,
+          async (revisionInput) => {
+            const revision = await createLlmResponse(
+              client,
+              [...currentInput, ...revisionInput],
+              [],
+              state.inputItems,
+              model,
+              instructions,
+              settings,
+              options.signal,
+              undefined,
+              undefined,
+              options.textCredits,
+              false,
+              undefined,
+              undefined,
+              undefined,
+              false,
+            );
+            recordResponseDebug(revision, state, model, settings);
+            return revision;
+          },
+        );
+      }
       let terminalOutputs: FunctionCallOutput[] | undefined;
       if (
         !creditWrapUp &&
@@ -2962,6 +3094,7 @@ async function requestLlmWithInstructions(
     const result = {
       response_id: lastResponseId,
       response: state.ignored ? undefined : getResponseText(response),
+      ...(state.expandedPlots && { expandedPlots: state.expandedPlots }),
       ...(state.ignored && { ignored: true }),
       replyMessageId: state.replyMessageId,
       generatedImageIds: state.generatedImageIds,

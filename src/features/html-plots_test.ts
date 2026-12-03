@@ -1,5 +1,5 @@
 import { test } from "bun:test";
-import { match, ok, strictEqual, throws } from "node:assert";
+import { match, ok, rejects, strictEqual, throws } from "node:assert";
 import { renderPlot } from "./html-plot-engine.ts";
 import { expandHtmlPlots } from "./html-plots.ts";
 
@@ -56,31 +56,35 @@ test("plot expressions cannot reach evaluation or large allocations", () => {
   }
 });
 
-test("visuals keep their markup while failed plots become warning notes", async () => {
+test("valid plots expand in place and invalid plots report the parser error", async () => {
   const html = await expandHtmlPlots(
     [
       "<html><div class='v-card'>",
       "<media-plot>y = x &lt; 0 ? -x : x^2</media-plot>",
-      "<media-plot>y = missing(x)</media-plot>",
       "</div></html>",
     ].join(""),
   );
 
   match(html, /^<html><div class='v-card'><figure class="v-plot"><svg/);
   match(html, /clip-path="url\(#plot-0\)"/);
-  match(
-    html,
-    /<aside class="v-note is-warn"><b>Plot unavailable<\/b>Cannot evaluate the plot: Undefined function missing<\/aside><\/div><\/html>$/,
+  match(html, /<\/figure><\/div><\/html>$/);
+  await rejects(
+    expandHtmlPlots(
+      "<media-plot>Разница в среднем 0 баллов: y = 0.85 + 0.15 * x / (x + 30)</media-plot>",
+    ),
+    /Cannot read plot line: Разница в среднем 0 баллов/,
   );
 });
 
 test("slow plots time out without blocking the bot", async () => {
   const started = performance.now();
-  const html = await expandHtmlPlots(
-    "<html><media-plot>f(n) = n < 1 ? 0 : f(n - 1) + f(n - 1)\ny = f(40)</media-plot></html>",
-    undefined,
-    200,
+  await rejects(
+    expandHtmlPlots(
+      "<html><media-plot>f(n) = n < 1 ? 0 : f(n - 1) + f(n - 1)\ny = f(40)</media-plot></html>",
+      undefined,
+      200,
+    ),
+    /Plot calculation exceeded the 0\.2 s limit/,
   );
   ok(performance.now() - started < 2_000);
-  match(html, /Plot calculation exceeded the 0\.2 s limit/);
 });

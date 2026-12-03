@@ -153,6 +153,107 @@ function budgetTestAnswer(id: string) {
   ]);
 }
 
+test("a repaired plot is rendered from validated SVG and only the final answer is saved", async () => {
+  const { insertHtmlVisuals } = await import("./html-visuals.ts");
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const invalid = "<media-plot>Unquoted label: y = x^2</media-plot>";
+  const corrected = '<media-plot>"Quoted label": y = x^2</media-plot>';
+  const diagnostic =
+    "Failed to send message: System Error: Cannot read plot line: Unquoted label: y = x^2. This error is only visible to you, please correct your response and send it again without mentioning the error";
+  const inputs: string[] = [];
+  const progress: string[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    inputs.push(JSON.stringify(body.input));
+    const isRetry = inputs.length > 1;
+    if (isRetry) {
+      strictEqual(body.tools, undefined);
+      strictEqual(body.context_management, undefined);
+    }
+    return Response.json(
+      createApiResponse(`resp_plot_${inputs.length}`, [
+        {
+          type: "message",
+          id: "msg_plot_commentary",
+          role: "assistant",
+          phase: "commentary",
+          status: "completed",
+          content: [
+            { type: "output_text", text: "Draft commentary", annotations: [] },
+          ],
+        },
+        {
+          type: "message",
+          id: "msg_plot_answer",
+          role: "assistant",
+          phase: "final_answer",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: isRetry ? corrected : invalid,
+              annotations: [],
+            },
+          ],
+        },
+      ]),
+    );
+  }) as typeof fetch;
+  try {
+    setLlmDeploymentName("big", "test-model");
+    const result = await requestLlm(
+      "Plot x squared.",
+      [],
+      undefined,
+      {
+        database,
+        preparePlots: true,
+        onProgress: ({ segments }) => {
+          progress.push(...(segments ?? []).map(({ text }) => text ?? ""));
+        },
+      },
+      "Answer the request.",
+    );
+    strictEqual(result.response, corrected);
+    strictEqual(inputs.length, 2);
+    ok(inputs[1]?.includes(invalid));
+    ok(inputs[1]?.includes(diagnostic));
+    deepStrictEqual(progress, []);
+    let rendered = "";
+    strictEqual(
+      await insertHtmlVisuals(
+        result.response,
+        async (html) => {
+          rendered = html;
+          return "image";
+        },
+        undefined,
+        result.expandedPlots,
+      ),
+      "image",
+    );
+    ok(rendered.includes("<svg"));
+    ok(!rendered.includes("<media-plot"));
+    const history = await database
+      .selectFrom("llm_chat_responses")
+      .selectAll()
+      .execute();
+    deepStrictEqual(
+      history.map(({ response_id }) => response_id),
+      ["resp_plot_2"],
+    );
+    ok(history[0]?.messages.includes("Quoted label"));
+    ok(!history[0]?.messages.includes("Unquoted label"));
+    ok(!history[0]?.messages.includes("Failed to send message"));
+    ok(!history[0]?.messages.includes("Draft commentary"));
+  } finally {
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("big", "");
+    await database.destroy();
+  }
+});
+
 test("image input with no caption never invents a user request", async () => {
   const originalFetch = globalThis.fetch;
   setLlmDeploymentName("big", "test-model");

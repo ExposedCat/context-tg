@@ -1514,6 +1514,7 @@ function formatDebugMarkdown(debug: LlmDebugInfo): string {
 type FormattedLlmResponse = {
   richMarkdown: string;
   toolFooter: string;
+  expandedPlots?: ReadonlyMap<string, string>;
 };
 
 function formatLlmResponse(
@@ -1536,6 +1537,7 @@ function formatLlmResponse(
     : "";
 
   return {
+    expandedPlots: llmResponse.expandedPlots,
     richMarkdown: [
       debugMarkdown,
       richMarkdown.trimEnd(),
@@ -1552,9 +1554,14 @@ async function prepareRichMarkdownResponse(
   insertImage: (html: string) => Promise<string>,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { richMarkdown, toolFooter } =
+  const { richMarkdown, toolFooter, expandedPlots } =
     typeof response === "string" ? { richMarkdown: response } : response;
-  const markdown = await insertHtmlVisuals(richMarkdown, insertImage, signal);
+  const markdown = await insertHtmlVisuals(
+    richMarkdown,
+    insertImage,
+    signal,
+    expandedPlots,
+  );
   return [markdown, toolFooter].filter(Boolean).join("\n\n");
 }
 
@@ -2106,6 +2113,7 @@ async function sendRecoveredErrorResponse(
           database: ctx.database,
           context: toolContext,
           agentId: agent.id,
+          preparePlots: true,
           signal,
           telemetry: createLlmCallTelemetry(
             ctx.chat?.type,
@@ -2659,6 +2667,7 @@ async function handleChatRequest(
             api: ctx.api,
             context: toolContext,
             agentId: agent.id,
+            preparePlots: true,
             telemetry: createLlmCallTelemetry(
               ctx.chat?.type,
               "normal",
@@ -3170,6 +3179,7 @@ async function handleGuestChatRequest(
         api: ctx.api,
         context: toolContext,
         agentId: guestAgent.id,
+        preparePlots: true,
         telemetry: createLlmCallTelemetry(
           ctx.chat.type,
           "guest",
@@ -3200,6 +3210,7 @@ async function handleGuestChatRequest(
           database: ctx.database,
           context: toolContext,
           agentId: guestAgent.id,
+          preparePlots: true,
           telemetry: createLlmCallTelemetry(
             ctx.chat.type,
             "guest",

@@ -157,6 +157,116 @@ test("raw model newlines survive chat delivery and Telegram HTTP serialization",
   }
 });
 
+test("repeated plot failures send only the final reply to Telegram", async () => {
+  const { setLlmDeploymentName } = await import("./llm-deployments.ts");
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const chat = { id: -1, type: "supergroup", title: "Test" } as const;
+  const bot = {
+    id: 42,
+    is_bot: true,
+    first_name: "Test",
+    username: "test_bot",
+  } as Context["me"];
+  const sent: string[] = [];
+  const inputs: string[] = [];
+  const answer = "The curve rises and levels off.";
+  const invalid = "<media-plot>Unquoted label: y = x / (x + 30)</media-plot>";
+  const valid = "<media-plot>y = x / (x + 30)</media-plot>";
+  const api = new Api("test", {
+    fetch: async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/sendRichMessage")) {
+        sent.push(JSON.parse(String(init?.body)).rich_message.markdown);
+        return Response.json({
+          ok: true,
+          result: {
+            message_id: 100 + sent.length,
+            date: 0,
+            chat,
+            from: bot,
+            rich_message: { blocks: [{ type: "paragraph", text: answer }] },
+          },
+        });
+      }
+      ok(String(url).endsWith("/sendChatAction"));
+      return Response.json({ ok: true, result: true });
+    },
+  });
+  globalThis.fetch = (async (_url, init) => {
+    inputs.push(String(init?.body));
+    const attempt = inputs.length;
+    return Response.json({
+      id: `resp_plot_attempt_${attempt}`,
+      object: "response",
+      status: "completed",
+      usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+      output: [
+        {
+          id: `msg_plot_attempt_${attempt}`,
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: attempt <= 4 ? invalid : `${answer}\n\n${valid}`,
+              annotations: [],
+            },
+          ],
+        },
+      ],
+    });
+  }) as typeof fetch;
+  try {
+    setLlmDeploymentName("big", "test-model");
+    const ctx = new GrammyContext(
+      {
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 0,
+          from: { id: 1, is_bot: false, first_name: "User" },
+          chat,
+          text: "лейло plot this curve",
+        },
+      },
+      api,
+      bot,
+    ) as Context;
+    ctx.database = database;
+    ctx.telemetry = { event: () => {} } as Context["telemetry"];
+    await chatComposer.middleware()(ctx, () => {
+      throw new Error("Named trigger should be handled");
+    });
+
+    strictEqual(inputs.length, 5);
+    for (const input of inputs.slice(1, 4)) {
+      ok(input.includes("please correct your response and send it again"));
+    }
+    ok(
+      inputs[4]?.includes(
+        "please do not send a plot anymore and send it again",
+      ),
+    );
+    deepStrictEqual(sent, [answer]);
+    const history = await database
+      .selectFrom("llm_chat_responses")
+      .selectAll()
+      .execute();
+    deepStrictEqual(
+      history.map(({ response_id }) => response_id),
+      ["resp_plot_attempt_5"],
+    );
+    ok(history[0]?.messages.includes(answer));
+    ok(!history[0]?.messages.includes("Failed to send message"));
+    ok(!history[0]?.messages.includes("<media-plot"));
+  } finally {
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("big", "");
+    await database.destroy();
+  }
+});
+
 test("Danbooru suffixes are hidden in chat history and override searches for only the current message", async () => {
   const { setLlmDeploymentName } = await import("./llm-deployments.ts");
   const database = await initDatabase()();

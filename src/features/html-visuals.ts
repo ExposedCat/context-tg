@@ -4,7 +4,7 @@ import {
   getRichMarkdownVisualBlocks,
   VISUAL_KIT_SLOT,
 } from "../utils/markdown.ts";
-import { expandHtmlPlots } from "./html-plots.ts";
+import { expandHtmlPlots, HtmlPlotError, hasHtmlPlots } from "./html-plots.ts";
 import { fetchHtmlVisualAsset } from "./html-visual-assets.ts";
 import {
   getHtmlVisualKit,
@@ -28,6 +28,63 @@ const MAX_ASSETS = 12;
 const ASSET_TYPES = new Set(["image", "stylesheet", "font"]);
 const VISUAL_URL = "http://html-visual.invalid/";
 const VISUAL_ORIGIN = new URL(VISUAL_URL).origin;
+
+function containsPlot(
+  markdown: string,
+  block: ReturnType<typeof getRichMarkdownVisualBlocks>[number],
+): boolean {
+  return hasHtmlPlots(block.html || markdown.slice(block.start, block.end));
+}
+
+export async function prepareHtmlVisualPlots(
+  markdown: string,
+  signal?: AbortSignal,
+) {
+  const expandedPlots = new Map<string, string>();
+  const errors: string[] = [];
+  if (!hasHtmlPlots(markdown)) return { expandedPlots, errors };
+
+  for (const [index, block] of getRichMarkdownVisualBlocks(
+    markdown,
+  ).entries()) {
+    if (!containsPlot(markdown, block)) continue;
+    signal?.throwIfAborted();
+    if (!block.complete) {
+      errors.push(
+        "Close the visual containing the plot with its matching end tag.",
+      );
+    } else if (
+      index >= MAX_VISUALS ||
+      Buffer.byteLength(block.html) > MAX_HTML_BYTES
+    ) {
+      errors.push(
+        "The visual containing the plot exceeds the response's visual count or size limit.",
+      );
+    } else if (!expandedPlots.has(block.html)) {
+      try {
+        expandedPlots.set(
+          block.html,
+          await expandHtmlPlots(block.html, signal),
+        );
+      } catch (error) {
+        if (!(error instanceof HtmlPlotError)) throw error;
+        errors.push(error.message);
+      }
+    }
+  }
+  return { expandedPlots, errors: [...new Set(errors)] };
+}
+
+export function stripRichMarkdownPlots(markdown: string): string {
+  let result = "";
+  let cursor = 0;
+  for (const block of getRichMarkdownVisualBlocks(markdown, false)) {
+    if (!containsPlot(markdown, block)) continue;
+    result += markdown.slice(cursor, block.start);
+    cursor = block.end;
+  }
+  return result + markdown.slice(cursor);
+}
 
 export async function renderHtmlVisual(
   html: string,
@@ -170,6 +227,7 @@ export async function insertHtmlVisuals(
   markdown: string,
   insertImage: (html: string) => Promise<string>,
   signal?: AbortSignal,
+  expandedPlots?: ReadonlyMap<string, string>,
 ): Promise<string> {
   let result = "";
   let cursor = 0;
@@ -184,7 +242,7 @@ export async function insertHtmlVisuals(
       Buffer.byteLength(block.html) <= MAX_HTML_BYTES
     ) {
       try {
-        image = await insertImage(block.html);
+        image = await insertImage(expandedPlots?.get(block.html) ?? block.html);
       } catch (error) {
         signal?.throwIfAborted();
         logError("Failed to insert HTML visual", { error });

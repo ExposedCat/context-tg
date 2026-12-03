@@ -130,7 +130,10 @@ ${body}
   return `<${element}${hasClass ? "" : ` class="${className}"`}${htmlAttributes}>${body}</${element}>`;
 }
 
-export function getRichMarkdownVisualBlocks(text: string): VisualBlock[] {
+export function getRichMarkdownVisualBlocks(
+  text: string,
+  groupAdjacent = true,
+): VisualBlock[] {
   if (!/<(?:html|media-|tg-)/i.test(text)) return [];
 
   const blocks: VisualBlock[] = [];
@@ -156,6 +159,7 @@ export function getRichMarkdownVisualBlocks(text: string): VisualBlock[] {
         : "");
     const previous = blocks.at(-1);
     if (
+      groupAdjacent &&
       graphic &&
       complete &&
       previous?.graphic &&
