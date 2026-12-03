@@ -1,8 +1,7 @@
-import { type ColumnType, sql } from "kysely";
+import type { ColumnType } from "kysely";
 import type { Context } from "../bot.ts";
 import { trollAgent } from "./agents/index.ts";
 import { areAutomaticResponsesBanished } from "./banish.ts";
-import type { Database } from "./database.ts";
 import { readLastMessages } from "./last-messages.ts";
 import { requestLlm, requestTrollingValidation } from "./llm.ts";
 import { LlmToolBudget } from "./llm-budget.ts";
@@ -11,10 +10,7 @@ import {
   formatSystemPromptMessageXml,
   getPromptDateTimeFromEpochSeconds,
 } from "./llm-prompt.ts";
-import {
-  advanceMessageInterval,
-  DEFAULT_INTERVAL_MESSAGE_COUNT,
-} from "./message-intervals.ts";
+import { advanceMessageInterval } from "./message-intervals.ts";
 import {
   type MessageMetadata,
   retryInaudibleVoiceMessages,
@@ -24,11 +20,7 @@ import {
   getMessageTopicScope,
 } from "./telegram.ts";
 import { createLlmCallTelemetry } from "./telemetry.ts";
-import {
-  DEFAULT_TROLLING_MODE,
-  getTrollingMode,
-  type TrollingMode,
-} from "./trolling-mode.ts";
+import { getTrollingMode, type TrollingMode } from "./trolling-mode.ts";
 import {
   createCreditCharge,
   createTextCreditCharge,
@@ -52,75 +44,6 @@ export type ChatTrollingTable = {
 };
 
 const TROLLING_CONTEXT_MESSAGE_COUNT = 11;
-
-export async function migrateTrolling(database: Database) {
-  await database.schema
-    .createTable("chat_trolling")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (column) => column.primaryKey().notNull())
-    .addColumn("message_count", "integer", (column) =>
-      column.notNull().defaultTo(0),
-    )
-    .addColumn("interval_message_count", "integer", (column) =>
-      column.notNull().defaultTo(DEFAULT_INTERVAL_MESSAGE_COUNT),
-    )
-    .addColumn("enabled", "integer", (column) => column.notNull().defaultTo(1))
-    .addColumn("trolling_mode", "text", (column) =>
-      column.notNull().defaultTo(DEFAULT_TROLLING_MODE),
-    )
-    .execute();
-
-  try {
-    await database.schema
-      .alterTable("chat_trolling")
-      .addColumn("interval_message_count", "integer", (column) =>
-        column.notNull().defaultTo(DEFAULT_INTERVAL_MESSAGE_COUNT),
-      )
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
-  const tables = await database.introspection.getTables();
-  const table = tables.find((table) => table.name === "chat_trolling");
-  if (!table) throw new Error("chat_trolling table is missing after migration");
-  if (!table.columns.some((column) => column.name === "trolling_mode")) {
-    await database.transaction().execute(async (transaction) => {
-      await transaction.schema
-        .alterTable("chat_trolling")
-        .addColumn("trolling_mode", "text", (column) =>
-          column.notNull().defaultTo(DEFAULT_TROLLING_MODE),
-        )
-        .execute();
-      if (table.columns.some((column) => column.name === "allow_insults")) {
-        const invalid =
-          await sql`select chat_id from chat_trolling where allow_insults not in (0, 1) or allow_insults is null limit 1`.execute(
-            transaction,
-          );
-        if (invalid.rows.length) {
-          throw new Error(
-            "Cannot migrate invalid chat_trolling.allow_insults; expected 0 or 1",
-          );
-        }
-        // Upgrade the previously stored two-mode preference once, atomically.
-        await sql`update chat_trolling set trolling_mode = case when allow_insults = 1 then 'mild' else 'clean' end`.execute(
-          transaction,
-        );
-      }
-    });
-  }
-
-  try {
-    await database.schema
-      .alterTable("chat_trolling")
-      .addColumn("enabled", "integer", (column) =>
-        column.notNull().defaultTo(1),
-      )
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-}
 
 function formatSenderName(sender: Sender): string {
   const name = [sender.first_name, sender.last_name].filter(Boolean).join(" ");

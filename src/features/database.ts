@@ -1,74 +1,39 @@
-import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
 import { Kysely } from "kysely";
-import {
-  type BanishedAutomaticResponsesTable,
-  migrateBanishedAutomaticResponses,
-} from "./banish.ts";
-import {
-  type CalendarChallengeTable,
-  type ChatCalendarSettingsTable,
-  type ChatCalendarTable,
-  migrateCalendars,
+import type { BanishedAutomaticResponsesTable } from "./banish.ts";
+import type {
+  CalendarChallengeTable,
+  ChatCalendarSettingsTable,
+  ChatCalendarTable,
 } from "./calendar-settings.ts";
-import {
-  type CalendarEventArchiveTable,
-  type CalendarWatchTable,
-  migrateCalendarOperations,
+import type {
+  CalendarEventArchiveTable,
+  CalendarWatchTable,
 } from "./calendar-storage.ts";
-import {
-  type EmojiPacksTable,
-  type GlobalEmojiPacksTable,
-  migrateEmojiPacks,
-} from "./emoji-packs.ts";
-import { APP_ENV } from "./env.ts";
-import { type ImagesTable, migrateImages } from "./images.ts";
-import {
-  type LlmResponseHistoryTable,
-  migrateLlmResponseHistory,
-} from "./llm-chat-responses.ts";
+import type { EmojiPacksTable, GlobalEmojiPacksTable } from "./emoji-packs.ts";
+import type { ImagesTable } from "./images.ts";
+import type { LlmResponseHistoryTable } from "./llm-chat-responses.ts";
 import {
   type ChatLlmSettingsTable,
   type LlmSettingsTable,
   loadLlmSettings,
-  migrateLlmSettings,
 } from "./llm-models.ts";
-import { type MemosTable, migrateMemos } from "./memos.ts";
-import {
-  type MessageJournalTable,
-  migrateMessageJournal,
-} from "./message-journal.ts";
-import {
-  type ChatProactiveResponsesTable,
-  migrateProactiveResponses,
-} from "./proactive.ts";
-import {
-  type CronMessagesTable,
-  migrateSchedules,
-  type ScheduledMessagesTable,
-} from "./schedules.ts";
-import { createSqliteDialect, openSqlite } from "./sqlite.ts";
-import { migrateTasks, type TasksTable } from "./tasks.ts";
-import {
-  type GuestResponseThreadsTable,
-  type GuestThreadLinksTable,
-  migrateThreads,
-  type ThreadsTable,
+import type { MemosTable } from "./memos.ts";
+import type { MessageJournalTable } from "./message-journal.ts";
+import type { ChatProactiveResponsesTable } from "./proactive.ts";
+import type { CronMessagesTable, ScheduledMessagesTable } from "./schedules.ts";
+import { StoreDialect } from "./store/dialect.ts";
+import { DocumentStore, type StorePersistence } from "./store/engine.ts";
+import { createMemoryPersistence } from "./store/persistence.ts";
+import { failInterruptedTasks, type TasksTable } from "./tasks.ts";
+import type {
+  GuestResponseThreadsTable,
+  GuestThreadLinksTable,
+  ThreadsTable,
 } from "./threads.ts";
-import { type ChatTrollingTable, migrateTrolling } from "./trolling.ts";
-import {
-  type ChatUsageLimitsTable,
-  type ChatUsageTable,
-  migrateUsage,
-} from "./usage.ts";
-import {
-  migrateUserSettings,
-  type UserSettingsTable,
-} from "./user-settings.ts";
-import {
-  migrateVoiceTranscriptions,
-  type VoiceTranscriptionsTable,
-} from "./voice-transcription.ts";
+import type { ChatTrollingTable } from "./trolling.ts";
+import type { ChatUsageLimitsTable, ChatUsageTable } from "./usage.ts";
+import type { UserSettingsTable } from "./user-settings.ts";
+import type { VoiceTranscriptionsTable } from "./voice-transcription.ts";
 
 export type DatabaseSchema = {
   banished_automatic_responses: BanishedAutomaticResponsesTable;
@@ -103,43 +68,21 @@ export type DatabaseSchema = {
 
 export type Database = Kysely<DatabaseSchema>;
 
-async function ensureDatabaseDirectory(databasePath: string) {
-  if (databasePath === ":memory:") {
-    return;
-  }
-
-  await mkdir(dirname(databasePath), { recursive: true });
-}
-
-export function initDatabase(databasePath = APP_ENV.SQLITE_PATH) {
-  const connect = async (): Promise<Database> => {
-    await ensureDatabaseDirectory(databasePath);
-
+/**
+ * Opens the bot's state store. Production passes OpenSearch persistence;
+ * without it, state lives in memory, which tests use.
+ */
+export function initDatabase(
+  persistence: StorePersistence = createMemoryPersistence(),
+) {
+  return async (): Promise<Database> => {
+    const store = new DocumentStore(persistence);
+    await store.load();
     const database = new Kysely<DatabaseSchema>({
-      dialect: createSqliteDialect(openSqlite(databasePath)),
+      dialect: new StoreDialect(store),
     });
-
-    await migrateThreads(database);
-    await migrateLlmResponseHistory(database);
-    await migrateLlmSettings(database);
-    await migrateUserSettings(database);
-    await migrateCalendars(database);
-    await migrateCalendarOperations(database);
-    await migrateTasks(database);
-    await migrateSchedules(database);
-    await migrateUsage(database);
-    await migrateProactiveResponses(database);
-    await migrateTrolling(database);
-    await migrateBanishedAutomaticResponses(database);
-    await migrateEmojiPacks(database);
-    await migrateMemos(database);
-    await migrateImages(database);
-    await migrateMessageJournal(database);
-    await migrateVoiceTranscriptions(database);
+    await failInterruptedTasks(database);
     await loadLlmSettings(database);
-
     return database;
   };
-
-  return connect;
 }

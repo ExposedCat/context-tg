@@ -1,10 +1,8 @@
 import { test } from "bun:test";
 import { deepStrictEqual, rejects, strictEqual } from "node:assert";
 import type { TranslateFunction } from "@grammyjs/i18n";
-import { Kysely } from "kysely";
 import type { Context } from "../bot.ts";
-import type { DatabaseSchema } from "./database.ts";
-import { createSqliteDialect, openSqlite } from "./sqlite.ts";
+import { initDatabase } from "./database.ts";
 import { TOKENS_PER_CREDIT } from "./text-tokens.ts";
 import {
   consumeUsage,
@@ -14,18 +12,13 @@ import {
   getUsageStatus,
   handleUsageCommand,
   hasUsageRemaining,
-  migrateUsage,
   parseGuestUsageCommand,
 } from "./usage.ts";
 
 Bun.env.ADMIN_ID = "1";
 
 async function database() {
-  const db = new Kysely<DatabaseSchema>({
-    dialect: createSqliteDialect(openSqlite(":memory:")),
-  });
-  await migrateUsage(db);
-  return db;
+  return await initDatabase()();
 }
 const t: TranslateFunction = (key, args) => `${key}:${JSON.stringify(args)}`;
 
@@ -240,32 +233,6 @@ test("credit errors show the actual shortage to two decimal places", async () =>
       () => charge("request"),
       /Daily credit limit reached \(1\.00\/1\)/,
     );
-  } finally {
-    await db.destroy();
-  }
-});
-
-test("usage migration preserves existing credit charges and initializes text accounting once", async () => {
-  const db = new Kysely<DatabaseSchema>({
-    dialect: createSqliteDialect(openSqlite(":memory:")),
-  });
-  try {
-    await db.schema
-      .createTable("credit_usage")
-      .addColumn("chat_id", "integer", (c) => c.notNull())
-      .addColumn("usage_date", "text", (c) => c.notNull())
-      .addColumn("used", "integer", (c) => c.notNull())
-      .addPrimaryKeyConstraint("credit_usage_pk", ["chat_id", "usage_date"])
-      .execute();
-    await db
-      .insertInto("credit_usage")
-      .values({ chat_id: -1, usage_date: getUsageDate(), used: 7 })
-      .execute();
-    await migrateUsage(db);
-    strictEqual((await getUsageStatus(db, -1)).used, 7);
-    await textCharge(db).charge(TOKENS_PER_CREDIT);
-    await migrateUsage(db);
-    strictEqual((await getUsageStatus(db, -1)).used, 8);
   } finally {
     await db.destroy();
   }
@@ -488,28 +455,6 @@ test("ADMIN_ID incurs no charges in normal or guest mode even at an exhausted ba
         );
       }
     }
-  } finally {
-    await db.destroy();
-  }
-});
-
-test("migration removes legacy reservations without changing usage", async () => {
-  const db = await database();
-  try {
-    await consumeUsage(db, -1, 10);
-    await db.schema
-      .createTable("credit_text_reservations")
-      .addColumn("tokens", "integer")
-      .execute();
-    await migrateUsage(db);
-    strictEqual((await getUsageStatus(db, -1)).used, 10);
-    strictEqual(await hasUsageRemaining(db, -1), true);
-    strictEqual(
-      (await db.introspection.getTables()).some(
-        (table) => table.name === "credit_text_reservations",
-      ),
-      false,
-    );
   } finally {
     await db.destroy();
   }

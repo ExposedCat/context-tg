@@ -10,7 +10,6 @@ import {
   getChatCalendar,
   getChatCalendars,
   linkChatCalendar,
-  migrateCalendars,
   setCalendarMcpEnabled,
 } from "./calendar-settings.ts";
 import { getCalendarEventArchive } from "./calendar-storage.ts";
@@ -484,10 +483,8 @@ test("Multiple calendars retain bindings, constrain availability and moves, and 
       (await getChatCalendar(f.database, -100))?.calendar_id,
       f.binding.calendar_id,
     );
-    await migrateCalendars(f.database);
     strictEqual((await getChatCalendars(f.database, -100)).length, 1);
     await f.run("unlink_calendar", { calendarId: f.binding.calendar_id });
-    await migrateCalendars(f.database);
     strictEqual((await getChatCalendars(f.database, -100)).length, 0);
   } finally {
     await f.database.destroy();

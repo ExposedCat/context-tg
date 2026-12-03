@@ -1,6 +1,6 @@
 import { createDebug } from "@grammyjs/debug";
 import { Composer, type Transformer } from "grammy";
-import { type Insertable, type Selectable, sql } from "kysely";
+import type { Insertable, Selectable } from "kysely";
 import type { Context } from "../bot.ts";
 import { escapeHtml, escapeHtmlAttribute } from "../utils/text.ts";
 import { canConfigureChat, isBotAdmin } from "./authorization.ts";
@@ -86,24 +86,6 @@ const registryPromisesByDatabase = new WeakMap<
 >();
 
 export const emojiPacksComposer = new Composer<Context>();
-
-export async function migrateEmojiPacks(database: Database) {
-  await database.schema
-    .createTable("emoji_packs")
-    .ifNotExists()
-    .addColumn("name", "text", (column) => column.primaryKey().notNull())
-    .addColumn("position", "integer", (column) => column.notNull())
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .execute();
-
-  await database.schema
-    .createTable("global_emoji_packs")
-    .ifNotExists()
-    .addColumn("name", "text", (column) => column.primaryKey().notNull())
-    .addColumn("position", "integer", (column) => column.notNull())
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .execute();
-}
 
 function getRegistryPromises(
   database: EmojiPacksDatabase,
@@ -275,7 +257,7 @@ async function createEmojiPack(
 
     const row = await transaction
       .selectFrom(table)
-      .select(sql<number>`coalesce(max(position), -1)`.as("max_position"))
+      .select((eb) => eb.fn.max("position").as("max_position"))
       .executeTakeFirst();
     const pack: CreateEmojiPack = {
       name,

@@ -1,5 +1,5 @@
-import { Database as Sqlite } from "bun:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { type Database, initDatabase } from "../features/database.ts";
 import { APP_ENV } from "../features/env.ts";
 import type { MessageJournalTable } from "../features/message-journal.ts";
 import {
@@ -316,39 +316,16 @@ async function importJournalBatch(
   await writeAndVerify(writes);
 }
 
-async function importJournal(sqlite: Sqlite, run: string): Promise<number> {
-  const exists = sqlite
-    .query(
-      "select 1 from sqlite_master where type = 'table' and name = 'message_journal'",
-    )
-    .get();
-  if (!exists) return 0;
-  const expected = sqlite
-    .query<{ total: number }, []>(
-      "select count(*) as total from message_journal",
-    )
-    .get()?.total;
-  const rows = sqlite.query<SourceJournalRow, []>(
-    "select * from message_journal order by chat_id, message_id",
-  );
-  let batch: SourceJournalRow[] = [];
-  let scanned = 0;
-  for (const row of rows.iterate()) {
-    batch.push(row);
-    if (batch.length < BATCH_SIZE) continue;
-    await importJournalBatch(batch, run);
-    scanned += batch.length;
-    batch = [];
-  }
-  if (batch.length > 0) {
-    await importJournalBatch(batch, run);
-    scanned += batch.length;
-  }
-  if (scanned !== expected)
-    throw new Error(
-      `SQLite changed during import or pagination was incomplete. Expected ${expected}, copied ${scanned}.`,
-    );
-  return scanned;
+async function importJournal(database: Database, run: string): Promise<number> {
+  const rows = (await database
+    .selectFrom("message_journal")
+    .selectAll()
+    .orderBy("chat_id")
+    .orderBy("message_id")
+    .execute()) as SourceJournalRow[];
+  for (let start = 0; start < rows.length; start += BATCH_SIZE)
+    await importJournalBatch(rows.slice(start, start + BATCH_SIZE), run);
+  return rows.length;
 }
 
 async function count(query: Record<string, unknown>): Promise<number> {
@@ -364,7 +341,7 @@ async function count(query: Record<string, unknown>): Promise<number> {
 }
 
 export async function migrateMessageArchive(
-  sqlitePath: string,
+  database: Database,
   emptyQdrant: boolean,
 ): Promise<{ qdrant: number; sqlite: number; messages: number }> {
   if (emptyQdrant && APP_ENV.QDRANT_URL)
@@ -375,13 +352,11 @@ export async function migrateMessageArchive(
     throw new Error(
       "Set QDRANT_URL for import, or explicitly pass --empty-qdrant for an empty source.",
     );
-  const sqlite = new Sqlite(sqlitePath, { readonly: true });
   const run = crypto.randomUUID();
-  try {
-    sqlite.exec("BEGIN");
+  {
     await createUnverifiedIndex();
     const qdrant = emptyQdrant ? 0 : await importQdrant(run);
-    const journal = await importJournal(sqlite, run);
+    const journal = await importJournal(database, run);
     await archiveRequest(archivePath("/_refresh"), undefined, "POST");
     const [copiedQdrant, copiedJournal, previousCount, messages] =
       await Promise.all([
@@ -411,8 +386,6 @@ export async function migrateMessageArchive(
       "PUT",
     );
     return totals;
-  } finally {
-    sqlite.close();
   }
 }
 
@@ -425,8 +398,12 @@ if (import.meta.main) {
     throw new Error(
       "Usage: bun run migrate:message-archive --sources-stopped [--empty-qdrant]. Stop all source writers before importing.",
     );
+  const { createOpenSearchPersistence } = await import(
+    "../features/store/persistence.ts"
+  );
+  const database = await initDatabase(createOpenSearchPersistence())();
   const totals = await migrateMessageArchive(
-    APP_ENV.SQLITE_PATH,
+    database,
     args.includes("--empty-qdrant"),
   );
   console.log("Verified message archive import", totals);

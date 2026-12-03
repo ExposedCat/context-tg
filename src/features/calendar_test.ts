@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { I18n } from "@grammyjs/i18n";
 import { Bot } from "grammy";
-import { sql } from "kysely";
 import type { Context } from "../bot.ts";
 import type { CalendarToolName } from "./calendar-mcp.ts";
 import type { CalendarChallengeTable } from "./calendar-settings.ts";
@@ -38,7 +37,6 @@ const {
   getCalendarChallenge,
   getChatCalendar,
   verifyCalendarSetup,
-  migrateCalendars,
   getCalendarMcpEnabled,
   setCalendarMcpEnabled,
 } = await import("./calendar-settings.ts");
@@ -48,8 +46,6 @@ const {
   GoogleCalendarApi,
   getGoogleCalendarApi,
 } = await import("./google-calendar.ts");
-const { setFinanceMcpEnabled, getFinanceMcpEnabled, migrateUserSettings } =
-  await import("./user-settings.ts");
 const { connectCalendarMcp } = await import("./calendar-mcp.ts");
 const { calendarComposer } = await import("./calendar.ts");
 const { configureComposer } = await import("./configure.ts");
@@ -363,7 +359,6 @@ test("Calendar verification rejects invitation spoofing, stale/replayed events, 
       0,
       "verification must never create or delete events",
     );
-    await migrateCalendars(database);
     strictEqual(
       (await getChatCalendar(database, -100))?.calendar_id,
       calendarId,
@@ -837,88 +832,6 @@ test("Calendar /settings and setup commands enforce actor/admin/message binding 
     );
     await click("cfg:calendar:-100:on");
     strictEqual(await getCalendarMcpEnabled(database, -100), true);
-  } finally {
-    mock.restore();
-    await database.destroy();
-  }
-});
-
-test("Calendar settings migration preserves legacy finance preferences and toggles remain independent", async () => {
-  const database = await initDatabase()();
-  try {
-    await database.schema.dropTable("user_settings").execute();
-    await database.schema
-      .createTable("user_settings")
-      .addColumn("user_id", "integer", (c) => c.primaryKey())
-      .addColumn("finance_mcp_enabled", "integer", (c) =>
-        c.notNull().defaultTo(0),
-      )
-      .execute();
-    await database
-      .insertInto("user_settings")
-      .values({ user_id: 2, finance_mcp_enabled: 1 })
-      .execute();
-    await migrateUserSettings(database);
-    await migrateUserSettings(database);
-    strictEqual(await getFinanceMcpEnabled(database, 2), true);
-    strictEqual(await getCalendarMcpEnabled(database, -100), false);
-    await setCalendarMcpEnabled(database, -100, true);
-    await setFinanceMcpEnabled(database, 2, false);
-    strictEqual(await getCalendarMcpEnabled(database, -100), true);
-    await setFinanceMcpEnabled(database, 2, true);
-    await setCalendarMcpEnabled(database, -100, false);
-    strictEqual(await getFinanceMcpEnabled(database, 2), true);
-  } finally {
-    await database.destroy();
-  }
-});
-
-test("Legacy Calendar enablement migrates once to known chats and preserves pending verification", async () => {
-  const mock = fixture();
-  const database = await initDatabase()();
-  try {
-    const challenge = await beginCalendarSetup(
-      database,
-      -100,
-      2,
-      calendarId,
-      await getGoogleCalendarApi(),
-    );
-    await setFinanceMcpEnabled(database, 2, true);
-    await database.schema
-      .alterTable("user_settings")
-      .addColumn("calendar_mcp_enabled", "integer", (column) =>
-        column.notNull().defaultTo(0),
-      )
-      .execute();
-    await sql`UPDATE user_settings SET calendar_mcp_enabled = 1 WHERE user_id = 2`.execute(
-      database,
-    );
-    await database.schema.dropTable("chat_calendar_settings").execute();
-    await database.schema
-      .alterTable("calendar_challenges")
-      .dropColumn("calendar_name")
-      .execute();
-    await migrateCalendars(database);
-    strictEqual(await getCalendarMcpEnabled(database, -100), true);
-    strictEqual(await getCalendarMcpEnabled(database, -200), false);
-    strictEqual(await getCalendarMcpEnabled(database, 2), false);
-    strictEqual(
-      (await getCalendarChallenge(database, -100))?.token,
-      challenge.token,
-    );
-    strictEqual(
-      (await getCalendarChallenge(database, -100))?.calendar_name,
-      "",
-    );
-    await setCalendarMcpEnabled(database, -100, false);
-    await migrateCalendars(database);
-    strictEqual(
-      await getCalendarMcpEnabled(database, -100),
-      false,
-      "migration cannot reenable a chat after opt-out",
-    );
-    strictEqual(await getFinanceMcpEnabled(database, 2), true);
   } finally {
     mock.restore();
     await database.destroy();

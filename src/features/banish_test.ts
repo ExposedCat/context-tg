@@ -7,7 +7,6 @@ import {
   areAutomaticResponsesBanished,
   banishAutomaticResponses,
   banishComposer,
-  migrateBanishedAutomaticResponses,
 } from "./banish.ts";
 import { prepareProactiveAgentResponse } from "./chat.ts";
 import { initDatabase } from "./database.ts";
@@ -38,7 +37,6 @@ test("banishment persists per forum topic, normalizes General, and covers non-fo
     strictEqual(await banned(forum.id, topic), false);
     await banishAutomaticResponses(database, forum.id, topic);
     await banishAutomaticResponses(database, forum.id, topic);
-    await migrateBanishedAutomaticResponses(database);
     strictEqual(await banned(forum.id, topic), true);
     strictEqual(
       await banned(forum.id, { ...topic, message_thread_id: 8 }),

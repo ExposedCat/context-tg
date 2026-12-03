@@ -1,7 +1,7 @@
 import type { Api } from "grammy";
-import { type ColumnType, type Insertable, type Selectable, sql } from "kysely";
+import type { ColumnType, Insertable, Selectable } from "kysely";
 import type { Context } from "../bot.ts";
-import { padDatePart } from "../utils/date.ts";
+import { formatLocalDateTime, padDatePart } from "../utils/date.ts";
 import {
   escapeHtml,
   escapeHtmlAttribute,
@@ -67,69 +67,12 @@ type TaskChat = {
   username?: string;
 };
 
-export async function migrateTasks(database: Database) {
-  await database.schema
-    .createTable("tasks")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (column) => column.notNull())
-    .addColumn("message_id", "integer", (column) => column.notNull())
-    .addColumn("thread_id", "integer", (column) => column.notNull())
-    .addColumn("task_text", "text", (column) => column.notNull())
-    .addColumn("started_at", "text", (column) => column.notNull())
-    .addColumn("status", "text", (column) =>
-      column.notNull().defaultTo("working"),
-    )
-    .addColumn("finished_at", "text")
-    .addPrimaryKeyConstraint("tasks_primary_key", ["chat_id", "message_id"])
-    .execute();
-
-  try {
-    await database.schema
-      .alterTable("tasks")
-      .addColumn("thread_id", "integer")
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
+/** Startup runs before polling, so any task still working lost its worker. */
+export async function failInterruptedTasks(database: Database): Promise<void> {
   await database
     .updateTable("tasks")
-    .set(({ ref }) => ({ thread_id: ref("message_id") }))
-    .where("thread_id", "is", null)
-    .execute();
-
-  const taskColumns = (await database.introspection.getTables()).find(
-    (table) => table.name === "tasks",
-  )?.columns;
-  if (!taskColumns?.some((column) => column.name === "status")) {
-    await database.transaction().execute(async (transaction) => {
-      await transaction.schema
-        .alterTable("tasks")
-        .addColumn("status", "text", (column) =>
-          column.notNull().defaultTo("working"),
-        )
-        .execute();
-      // Older databases recorded completion using only finished_at.
-      await transaction
-        .updateTable("tasks")
-        .set({ status: "finished" })
-        .where("finished_at", "is not", null)
-        .execute();
-    });
-  }
-
-  // Startup runs before polling. Any persisted working task lost its worker.
-  await database
-    .updateTable("tasks")
-    .set({ status: "failed", finished_at: sql`datetime('now', 'localtime')` })
+    .set({ status: "failed", finished_at: formatLocalDateTime() })
     .where("status", "=", "working")
-    .execute();
-
-  await database.schema
-    .createIndex("tasks_chat_thread_started_at_index")
-    .ifNotExists()
-    .on("tasks")
-    .columns(["chat_id", "thread_id", "started_at"])
     .execute();
 }
 
@@ -137,7 +80,7 @@ export async function createTask(
   database: Database,
   task: CreateTask,
 ): Promise<Task> {
-  const startedAt = task.started_at ?? (await getCurrentSqliteDate(database));
+  const startedAt = task.started_at ?? formatLocalDateTime();
   const row = {
     chat_id: task.chat_id,
     message_id: task.message_id,
@@ -172,19 +115,11 @@ export async function completeTask(
 ): Promise<void> {
   await database
     .updateTable("tasks")
-    .set({ finished_at: sql`datetime('now', 'localtime')`, status })
+    .set({ finished_at: formatLocalDateTime(), status })
     .where("chat_id", "=", chat_id)
     .where("message_id", "=", message_id)
     .where("status", "=", "working")
     .execute();
-}
-
-async function getCurrentSqliteDate(database: Database): Promise<string> {
-  const row = await database
-    .selectNoFrom(sql<string>`datetime('now', 'localtime')`.as("date"))
-    .executeTakeFirstOrThrow();
-
-  return row.date;
 }
 
 function getTaskKey({ chat_id, message_id }: TaskKey): string {
@@ -294,7 +229,7 @@ export async function stopPendingThreads(
 ): Promise<number> {
   const tasks = await database
     .updateTable("tasks")
-    .set({ status: "canceled", finished_at: sql`datetime('now', 'localtime')` })
+    .set({ status: "canceled", finished_at: formatLocalDateTime() })
     .where("chat_id", "=", caller.chat_id)
     .where("message_id", "!=", caller.message_id)
     .where("status", "=", "working")

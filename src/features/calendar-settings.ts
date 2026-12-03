@@ -1,4 +1,3 @@
-import { sql } from "kysely";
 import type { Database } from "./database.ts";
 import {
   type CalendarEvent,
@@ -40,89 +39,6 @@ export type CalendarApi = Pick<
   GoogleCalendarApi,
   "email" | "metadata" | "assertWritable" | "request" | "requestGlobal"
 > & { authKind?: "service_account" | "oauth" };
-
-export async function migrateCalendars(database: Database): Promise<void> {
-  const existingTables = await database.introspection.getTables();
-  await database.schema
-    .createTable("chat_calendars")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.primaryKey())
-    .addColumn("calendar_id", "text", (c) => c.notNull())
-    .addColumn("name", "text", (c) => c.notNull())
-    .addColumn("time_zone", "text", (c) => c.notNull())
-    .addColumn("linked_by", "integer", (c) => c.notNull())
-    .addColumn("verified_at", "integer", (c) => c.notNull())
-    .addColumn("verification_id", "text", (c) => c.notNull())
-    .execute();
-  await database.schema
-    .createTable("chat_calendar_links")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.notNull())
-    .addColumn("calendar_id", "text", (c) => c.notNull())
-    .addColumn("name", "text", (c) => c.notNull())
-    .addColumn("time_zone", "text", (c) => c.notNull())
-    .addColumn("linked_by", "integer", (c) => c.notNull())
-    .addColumn("verified_at", "integer", (c) => c.notNull())
-    .addColumn("verification_id", "text", (c) => c.notNull())
-    .addPrimaryKeyConstraint("chat_calendar_links_pk", [
-      "chat_id",
-      "calendar_id",
-    ])
-    .execute();
-  await sql`INSERT OR IGNORE INTO chat_calendar_links
-    SELECT chat_id, calendar_id, name, time_zone, linked_by, verified_at, verification_id FROM chat_calendars`.execute(
-    database,
-  );
-  await database.schema
-    .createTable("calendar_challenges")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.primaryKey())
-    .addColumn("user_id", "integer", (c) => c.notNull())
-    .addColumn("calendar_id", "text", (c) => c.notNull())
-    .addColumn("calendar_name", "text", (c) => c.notNull().defaultTo(""))
-    .addColumn("token", "text", (c) => c.notNull().unique())
-    .addColumn("title", "text", (c) => c.notNull())
-    .addColumn("day", "text", (c) => c.notNull())
-    .addColumn("created_at", "integer", (c) => c.notNull())
-    .addColumn("expires_at", "integer", (c) => c.notNull())
-    .addColumn("verified_at", "integer")
-    .addColumn("message_id", "integer")
-    .execute();
-  const oldChallenges = existingTables.find(
-    (table) => table.name === "calendar_challenges",
-  );
-  if (
-    oldChallenges &&
-    !oldChallenges.columns.some((column) => column.name === "calendar_name")
-  )
-    await database.schema
-      .alterTable("calendar_challenges")
-      .addColumn("calendar_name", "text", (c) => c.notNull().defaultTo(""))
-      .execute();
-  await database.schema
-    .createTable("chat_calendar_settings")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.primaryKey())
-    .addColumn("enabled", "integer", (c) => c.notNull().defaultTo(0))
-    .execute();
-  // Carry the setup administrator's legacy preference to known chats once.
-  // Never infer access for arbitrary chats from a personal toggle.
-  if (
-    !existingTables.some((table) => table.name === "chat_calendar_settings") &&
-    existingTables
-      .find((table) => table.name === "user_settings")
-      ?.columns.some((column) => column.name === "calendar_mcp_enabled")
-  ) {
-    await sql`INSERT INTO chat_calendar_settings (chat_id, enabled)
-      SELECT known.chat_id, MAX(users.calendar_mcp_enabled)
-      FROM (
-        SELECT chat_id, linked_by AS user_id FROM chat_calendars
-        UNION ALL
-        SELECT chat_id, user_id FROM calendar_challenges
-      ) AS known JOIN user_settings AS users ON users.user_id = known.user_id
-      GROUP BY known.chat_id`.execute(database);
-  }
-}
 
 export async function getCalendarMcpEnabled(
   database: Database,

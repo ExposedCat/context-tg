@@ -3,6 +3,10 @@ import { initBot } from "./bot.ts";
 import { type Database, initDatabase } from "./features/database.ts";
 import { APP_ENV } from "./features/env.ts";
 import { requireVerifiedMessageArchive } from "./features/opensearch-messages.ts";
+import {
+  createOpenSearchPersistence,
+  requireVerifiedStore,
+} from "./features/store/persistence.ts";
 
 const [logDebug, logError] = [
   createDebug("app:main:debug"),
@@ -11,13 +15,12 @@ const [logDebug, logError] = [
 
 let database: Database;
 try {
-  if (APP_ENV.OPENSEARCH_URL) await requireVerifiedMessageArchive();
-  else if (!APP_ENV.QDRANT_URL)
-    throw new Error(
-      "Set OPENSEARCH_URL or QDRANT_URL before starting the bot.",
-    );
-  const connect = initDatabase();
-  database = await connect();
+  if (!APP_ENV.OPENSEARCH_URL)
+    throw new Error("Set OPENSEARCH_URL before starting the bot.");
+  // Both markers come from verified imports; never start on empty state.
+  await requireVerifiedMessageArchive();
+  await requireVerifiedStore();
+  database = await initDatabase(createOpenSearchPersistence())();
   logDebug("Database connected successfully");
 } catch (error) {
   logError("Failed to connect to database", { error });

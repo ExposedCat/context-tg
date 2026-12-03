@@ -19,19 +19,6 @@ export type BanishedAutomaticResponsesTable = {
   topic_id: number;
 };
 
-export async function migrateBanishedAutomaticResponses(database: Database) {
-  await database.schema
-    .createTable("banished_automatic_responses")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (column) => column.notNull())
-    .addColumn("topic_id", "integer", (column) => column.notNull())
-    .addPrimaryKeyConstraint("banished_automatic_responses_pk", [
-      "chat_id",
-      "topic_id",
-    ])
-    .execute();
-}
-
 function getBanishTopicId(message: BanishMessage): number {
   const reply = message.reply_to_message;
   const forum =

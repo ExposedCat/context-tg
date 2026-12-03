@@ -1,10 +1,15 @@
 import { createDebug } from "@grammyjs/debug";
-import { type ColumnType, type Insertable, type Selectable, sql } from "kysely";
+import type {
+  ColumnType,
+  ExpressionBuilder,
+  Insertable,
+  Selectable,
+} from "kysely";
 import type { Context } from "../bot.ts";
 import { padDatePart } from "../utils/date.ts";
 import { normalizeRichMarkdown } from "../utils/markdown.ts";
 import { escapeHtml, normalizeWhitespace } from "../utils/text.ts";
-import type { Database } from "./database.ts";
+import type { Database, DatabaseSchema } from "./database.ts";
 import { resolveRichMessageImageMedia } from "./images.ts";
 import {
   describeRecurrence,
@@ -28,12 +33,6 @@ type CronMessageStatus =
   | "failed"
   | "completed"
   | "canceled";
-type CronIntervalUnit =
-  | "dayOfMonth"
-  | "dayOfWeek"
-  | "hour"
-  | "minute"
-  | "month";
 
 export type ScheduledMessagesTable = {
   id: string;
@@ -162,36 +161,42 @@ const scheduledMessageControllers = new Map<string, Bun.CronJob>();
 const cronMessageControllers = new Map<string, ReturnType<typeof setTimeout>>();
 let dispatcherGeneration = 0;
 
-const scheduledMessageSelect = [
-  "id",
-  sql<string>`CAST(chat_id AS TEXT)`.as("chat_id"),
-  "thread_id",
-  "message",
-  "short_elaboration",
-  "scheduled_at",
-  "created_at",
-  "status",
-  "sent_at",
-  "canceled_at",
-  "last_error",
-] as const;
-const cronMessageSelect = [
-  "id",
-  sql<string>`CAST(chat_id AS TEXT)`.as("chat_id"),
-  "thread_id",
-  "message",
-  "short_elaboration",
-  "rrule",
-  "starts_at",
-  "timezone",
-  "next_run_at",
-  "next_allowed_at",
-  "created_at",
-  "status",
-  "last_sent_at",
-  "canceled_at",
-  "last_error",
-] as const;
+const scheduledMessageSelect = (
+  eb: ExpressionBuilder<DatabaseSchema, "scheduled_messages">,
+) =>
+  [
+    "id",
+    eb.cast<string>("chat_id", "text").as("chat_id"),
+    "thread_id",
+    "message",
+    "short_elaboration",
+    "scheduled_at",
+    "created_at",
+    "status",
+    "sent_at",
+    "canceled_at",
+    "last_error",
+  ] as const;
+const cronMessageSelect = (
+  eb: ExpressionBuilder<DatabaseSchema, "cron_messages">,
+) =>
+  [
+    "id",
+    eb.cast<string>("chat_id", "text").as("chat_id"),
+    "thread_id",
+    "message",
+    "short_elaboration",
+    "rrule",
+    "starts_at",
+    "timezone",
+    "next_run_at",
+    "next_allowed_at",
+    "created_at",
+    "status",
+    "last_sent_at",
+    "canceled_at",
+    "last_error",
+  ] as const;
 
 let dispatcher:
   | {
@@ -205,177 +210,6 @@ export class ScheduleValidationError extends Error {
     super(message);
     this.name = "ScheduleValidationError";
   }
-}
-
-export async function migrateSchedules(database: Database): Promise<void> {
-  await database.schema
-    .createTable("scheduled_messages")
-    .ifNotExists()
-    .addColumn("id", "text", (column) => column.primaryKey().notNull())
-    .addColumn("chat_id", "text", (column) => column.notNull())
-    .addColumn("thread_id", "integer")
-    .addColumn("message", "text", (column) => column.notNull())
-    .addColumn("short_elaboration", "text")
-    .addColumn("scheduled_at", "text", (column) => column.notNull())
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .addColumn("status", "text", (column) =>
-      column.notNull().defaultTo("scheduled"),
-    )
-    .addColumn("sent_at", "text")
-    .addColumn("canceled_at", "text")
-    .addColumn("last_error", "text")
-    .execute();
-
-  const columns = await sql<{
-    name: string;
-  }>`PRAGMA table_info(cron_messages)`.execute(database);
-  if (
-    columns.rows.length &&
-    !columns.rows.some((column) => column.name === "rrule")
-  ) {
-    await migrateLegacyCronMessages(database);
-  } else {
-    await createCronMessagesTable(database, "cron_messages");
-  }
-
-  // Older one-time schedules may predate the label column.
-  const scheduledColumns = await sql<{
-    name: string;
-  }>`PRAGMA table_info(scheduled_messages)`.execute(database);
-  if (
-    !scheduledColumns.rows.some((column) => column.name === "short_elaboration")
-  ) {
-    await database.schema
-      .alterTable("scheduled_messages")
-      .addColumn("short_elaboration", "text")
-      .execute();
-  }
-
-  await sql`
-    CREATE UNIQUE INDEX IF NOT EXISTS scheduled_messages_active_chat_at_index
-    ON scheduled_messages(chat_id, scheduled_at)
-    WHERE status IN ('scheduled', 'sending')
-  `.execute(database);
-
-  await sql`
-    CREATE INDEX IF NOT EXISTS scheduled_messages_chat_status_at_index
-    ON scheduled_messages(chat_id, status, scheduled_at)
-  `.execute(database);
-
-  await sql`
-    CREATE INDEX IF NOT EXISTS cron_messages_chat_status_created_index
-    ON cron_messages(chat_id, status, created_at)
-  `.execute(database);
-}
-
-async function createCronMessagesTable(
-  database: Database,
-  table: string,
-): Promise<void> {
-  await database.schema
-    .createTable(table)
-    .ifNotExists()
-    .addColumn("id", "text", (c) => c.primaryKey().notNull())
-    .addColumn("chat_id", "text", (c) => c.notNull())
-    .addColumn("thread_id", "integer")
-    .addColumn("message", "text", (c) => c.notNull())
-    .addColumn("short_elaboration", "text")
-    .addColumn("rrule", "text", (c) => c.notNull())
-    .addColumn("starts_at", "text", (c) => c.notNull())
-    .addColumn("timezone", "text", (c) => c.notNull())
-    .addColumn("next_run_at", "text")
-    .addColumn("next_allowed_at", "text")
-    .addColumn("created_at", "text", (c) => c.notNull())
-    .addColumn("status", "text", (c) => c.notNull().defaultTo("active"))
-    .addColumn("last_sent_at", "text")
-    .addColumn("canceled_at", "text")
-    .addColumn("last_error", "text")
-    .execute();
-}
-
-type LegacyCronMessage = {
-  id: string;
-  chat_id: string;
-  thread_id?: number | null;
-  message: string;
-  short_elaboration?: string | null;
-  interval_unit: CronIntervalUnit;
-  interval_value: number;
-  created_at: string;
-  status: "active" | "canceled";
-  last_sent_at: string | null;
-  canceled_at: string | null;
-  last_error: string | null;
-};
-
-async function migrateLegacyCronMessages(database: Database): Promise<void> {
-  await database.transaction().execute(async (transaction) => {
-    const { rows } =
-      await sql<LegacyCronMessage>`SELECT * FROM cron_messages`.execute(
-        transaction,
-      );
-    await createCronMessagesTable(transaction, "cron_messages_rrule_migration");
-    for (const row of rows) {
-      const step = row.interval_value;
-      const sequence = (start: number, end: number) =>
-        Array.from(
-          { length: Math.floor((end - start) / step) + 1 },
-          (_, i) => start + i * step,
-        );
-      let rrule: string;
-      let adjusted = false;
-      switch (row.interval_unit) {
-        case "minute": {
-          const minutes =
-            step < 5
-              ? [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]
-              : sequence(0, 59);
-          if (minutes.length > 1 && 60 - minutes[minutes.length - 1] < 5) {
-            minutes.pop();
-            adjusted = true;
-          }
-          adjusted ||= step < 5;
-          rrule = `FREQ=HOURLY;BYMINUTE=${minutes.join(",")}`;
-          break;
-        }
-        case "hour":
-          rrule = `FREQ=DAILY;BYHOUR=${sequence(0, 23).join(",")};BYMINUTE=0`;
-          break;
-        case "dayOfWeek":
-          rrule = `FREQ=WEEKLY;BYDAY=${sequence(0, 6)
-            .map((day) => ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][day])
-            .join(",")};BYHOUR=0;BYMINUTE=0`;
-          break;
-        case "dayOfMonth":
-          rrule = `FREQ=MONTHLY;BYMONTHDAY=${sequence(1, 31).join(",")};BYHOUR=0;BYMINUTE=0`;
-          break;
-        case "month":
-          rrule = `FREQ=YEARLY;BYMONTH=${sequence(1, 12).join(",")};BYMONTHDAY=1;BYHOUR=0;BYMINUTE=0`;
-          break;
-      }
-      const recurrence = normalizeRecurrence({
-        rrule,
-        startsAt: new Date(row.created_at)
-          .toISOString()
-          .slice(0, 16)
-          .replace("T", " "),
-        timezone: "UTC",
-      });
-      const note = adjusted
-        ? "Legacy schedule adjusted to enforce the five-minute minimum."
-        : row.last_error;
-      await sql`INSERT INTO cron_messages_rrule_migration
-        (id, chat_id, thread_id, message, short_elaboration, rrule, starts_at, timezone, created_at, status, last_sent_at, canceled_at, last_error, next_allowed_at)
-        VALUES (${row.id}, ${String(row.chat_id)}, ${row.thread_id ?? null}, ${row.message}, ${row.short_elaboration ?? null}, ${recurrence.rrule}, ${recurrence.startsAt}, ${recurrence.timezone}, ${row.created_at}, ${row.status}, ${row.last_sent_at}, ${row.canceled_at}, ${note}, ${row.last_sent_at ? new Date(new Date(row.last_sent_at).getTime() + MIN_RECURRENCE_MS).toISOString() : null})`.execute(
-        transaction,
-      );
-    }
-    await transaction.schema.dropTable("cron_messages").execute();
-    await transaction.schema
-      .alterTable("cron_messages_rrule_migration")
-      .renameTo("cron_messages")
-      .execute();
-  });
 }
 
 function createId(): string {

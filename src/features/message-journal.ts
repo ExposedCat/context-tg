@@ -1,4 +1,3 @@
-import { sql } from "kysely";
 import type { Database } from "./database.ts";
 import { APP_ENV } from "./env.ts";
 import type { MessageMetadata, MessageThreadScope } from "./messages.ts";
@@ -14,42 +13,6 @@ export type MessageJournalTable = {
   next_attempt_at: number | null;
   from_reply: number;
 };
-
-export async function migrateMessageJournal(database: Database): Promise<void> {
-  await database.schema
-    .createTable("message_journal")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (column) => column.notNull())
-    .addColumn("message_id", "integer", (column) => column.notNull())
-    .addColumn("edit_date", "integer", (column) => column.notNull())
-    .addColumn("observed_at", "integer", (column) => column.notNull())
-    .addColumn("revision", "text", (column) => column.notNull())
-    .addColumn("payload", "text")
-    .addColumn("next_attempt_at", "integer")
-    .addColumn("from_reply", "integer", (column) =>
-      column.notNull().defaultTo(0),
-    )
-    .addPrimaryKeyConstraint("message_journal_pk", ["chat_id", "message_id"])
-    .execute();
-  const journal = (await database.introspection.getTables()).find(
-    ({ name }) => name === "message_journal",
-  );
-  if (!journal?.columns.some(({ name }) => name === "from_reply")) {
-    await database.schema
-      .alterTable("message_journal")
-      .addColumn("from_reply", "integer", (column) =>
-        column.notNull().defaultTo(0),
-      )
-      .execute();
-  }
-  await database.schema
-    .createIndex("message_journal_pending")
-    .ifNotExists()
-    .on("message_journal")
-    .column("next_attempt_at")
-    .where("next_attempt_at", "is not", null)
-    .execute();
-}
 
 export async function saveMessageForIndexing(
   database: Database,
@@ -136,7 +99,7 @@ export async function updateRememberedMessage(
 ): Promise<boolean> {
   const row = await database
     .selectFrom("message_journal")
-    .select(["payload", "revision"])
+    .select(["payload", "revision", "observed_at"])
     .where("chat_id", "=", chatId)
     .where("message_id", "=", messageId)
     .executeTakeFirst();
@@ -150,7 +113,7 @@ export async function updateRememberedMessage(
     .set({
       payload: JSON.stringify(next),
       revision: crypto.randomUUID(),
-      observed_at: sql<number>`max(observed_at + 1, ${Date.now() * 1_000})`,
+      observed_at: Math.max(row.observed_at + 1, Date.now() * 1_000),
       next_attempt_at: Date.now(),
     })
     .where("chat_id", "=", chatId)
@@ -182,31 +145,27 @@ export async function readRememberedMessagePage(
     limit,
   }: RememberedMessagePage,
 ): Promise<MessageMetadata[]> {
-  const topic = sql<number>`json_extract(payload, '$.thread_id')`;
   let query = database
     .selectFrom("message_journal")
     .select("payload")
     .where("chat_id", "=", chatId)
     .where("payload", "is not", null);
-  if (threadId === null) query = query.where(topic, "is", null);
-  else if (threadId !== undefined) query = query.where(topic, "=", threadId);
   if (maxId !== undefined) query = query.where("message_id", "<=", maxId);
   if (afterId !== undefined) query = query.where("message_id", ">", afterId);
   if (ids !== undefined) query = query.where("message_id", "in", ids);
-  if (mediaGroupId !== undefined) {
-    query = query.where(
-      sql`json_extract(payload, '$.media_group_id')`,
-      "=",
-      mediaGroupId,
-    );
-  }
   const rows = await query
     .orderBy("message_id", afterId === undefined ? "desc" : "asc")
-    .limit(limit)
     .execute();
-  return rows.flatMap(({ payload }) =>
-    payload ? [JSON.parse(payload) as MessageMetadata] : [],
-  );
+  return rows
+    .flatMap(({ payload }) =>
+      payload ? [JSON.parse(payload) as MessageMetadata] : [],
+    )
+    .filter(
+      (message) =>
+        (threadId === undefined || (message.thread_id ?? null) === threadId) &&
+        (mediaGroupId === undefined || message.media_group_id === mediaGroupId),
+    )
+    .slice(0, limit);
 }
 
 export async function getJournaledMessages(

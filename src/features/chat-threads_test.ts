@@ -10,7 +10,7 @@ const { setLlmDeploymentName } = await import("./llm-deployments.ts");
 const { saveMessageForIndexing } = await import("./message-journal.ts");
 const { waitForMessageIndexes } = await import("./messages.ts");
 const { countTextTokens, TOKENS_PER_CREDIT } = await import("./text-tokens.ts");
-const { getThread, migrateThreads, saveThread } = await import("./threads.ts");
+const { getThread, saveThread } = await import("./threads.ts");
 const { getUsageStatus, handleUsageCommand } = await import("./usage.ts");
 
 type Message = NonNullable<Context["message"]>;
@@ -469,7 +469,6 @@ test("guest forum messages start fresh without explicit replies and preserve rep
   try {
     const first = await f.send(groupMessage(10, 7), null, "Topic seven root.");
     await f.send(groupMessage(12, 8), null);
-    await migrateThreads(f.database);
     await f.send({ ...groupMessage(14, 7), from: bob }, null);
     ok(!JSON.stringify(f.requests.at(-1)?.input).includes("Topic seven root."));
     await f.send(
@@ -627,65 +626,6 @@ test("group history survives guest-to-member and member-to-guest replies", async
   }
 });
 
-test("migration restores exact legacy inline IDs without restoring content or time guesses", async () => {
-  const f = await fixture();
-  try {
-    await f.database
-      .insertInto("guest_response_threads")
-      .values({
-        chat_id: bob.id,
-        conversation_key: `dm:${alice.id}:${bob.id}:0`,
-        caller_id: alice.id,
-        response_fingerprint: "legacy",
-        trigger_message_id: 90,
-        thread_id: 90,
-        response_id: "legacy-response",
-        inline_message_id: inlineId(alice.id, 99),
-        content_fingerprint: "old-content-guess",
-        created_at: "1999-01-01T00:00:00.000Z",
-        updated_at: "1999-01-01T00:00:00.000Z",
-      })
-      .execute();
-    await migrateThreads(f.database);
-    await migrateThreads(f.database);
-    await f.send(
-      { ...dm(100), reply_to_message: parent(99, "Different text") },
-      "legacy-response",
-    );
-    const legacy = await f.database
-      .selectFrom("guest_response_threads")
-      .selectAll()
-      .where("response_fingerprint", "=", "legacy")
-      .executeTakeFirstOrThrow();
-    strictEqual(legacy.response_id, "legacy-response");
-    // Updating an existing numeric link must update its artificial root too.
-    await saveThread(f.database, {
-      chat_id: group.id,
-      message_id: 5,
-      thread_id: 5,
-      response_id: "old",
-    });
-    await saveThread(f.database, {
-      chat_id: group.id,
-      message_id: 5,
-      thread_id: 7,
-      response_id: "new",
-    });
-    strictEqual(
-      (
-        await f.database
-          .selectFrom("threads")
-          .selectAll()
-          .where("message_id", "=", 5)
-          .executeTakeFirstOrThrow()
-      ).thread_id,
-      7,
-    );
-  } finally {
-    await f.close();
-  }
-});
-
 test("duplicate guest answers resume exact parents and old branches after restart", async () => {
   const f = await fixture();
   try {
@@ -707,8 +647,6 @@ test("duplicate guest answers resume exact parents and old branches after restar
       { ...dm(210), reply_to_message: parent(153, "Edited text") },
       first,
     );
-    await migrateThreads(f.database);
-    await migrateThreads(f.database);
     await f.send({ ...dm(220), reply_to_message: parent(199) }, second);
     await f.send({ ...dm(230), reply_to_message: parent(153) }, first);
     ok(!JSON.stringify(f.requests.at(-1)?.input).includes("second root"));
@@ -836,7 +774,6 @@ test("alternating DM participants retain the original currency request without c
     const input = JSON.stringify(f.requests.at(-1)?.input);
     for (const text of ["9.6 million crowns in euros", "Czech", "convert that"])
       ok(input.includes(text));
-    await migrateThreads(f.database);
     // The alias survives restart, formatting changes and later duplicates.
     await f.send(
       dm(110),

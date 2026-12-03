@@ -18,24 +18,6 @@ export type LlmResponseHistoryTable = {
   updated_at: string;
 };
 
-export async function migrateLlmResponseHistory(database: Database) {
-  await database.schema
-    .createTable("llm_response_memory")
-    .ifNotExists()
-    .addColumn("response_id", "text", (column) => column.primaryKey().notNull())
-    .addColumn("memory_state", "text", (column) => column.notNull())
-    .execute();
-  await database.schema
-    .createTable("llm_chat_responses")
-    .ifNotExists()
-    .addColumn("response_id", "text", (column) => column.primaryKey().notNull())
-    .addColumn("previous_response_id", "text")
-    .addColumn("messages", "text", (column) => column.notNull())
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .addColumn("updated_at", "text", (column) => column.notNull())
-    .execute();
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -1,30 +1,21 @@
 import { setSystemTime, test } from "bun:test";
 import { deepStrictEqual, match, rejects, strictEqual } from "node:assert";
 import type { Api } from "grammy";
-import { Kysely, sql } from "kysely";
-import type { Database, DatabaseSchema } from "./database.ts";
-import { migrateImages } from "./images.ts";
-import { MIN_RECURRENCE_MS, nextOccurrences } from "./recurrence.ts";
+import { type Database, initDatabase } from "./database.ts";
+import { MIN_RECURRENCE_MS } from "./recurrence.ts";
 import {
   cancelCronMessage,
   createCronMessage,
   getScheduleList,
   listActiveCronMessages,
-  migrateSchedules,
   sendCronMessage,
   startScheduleDispatcher,
   stopScheduleDispatcher,
 } from "./schedules.ts";
-import { createSqliteDialect, openSqlite } from "./sqlite.ts";
 
 const NOW = Date.parse("2040-01-02T08:00:00Z");
 async function fixture() {
-  const database = new Kysely<DatabaseSchema>({
-    dialect: createSqliteDialect(openSqlite(":memory:")),
-  });
-  await migrateSchedules(database);
-  await migrateImages(database);
-  return database;
+  return await initDatabase()();
 }
 const input = {
   chatId: 42,
@@ -361,80 +352,5 @@ test("the restored timer dispatches a due occurrence, then cancellation stops fu
     stopScheduleDispatcher();
     await database.destroy();
     setSystemTime();
-  }
-});
-
-test("legacy migration preserves IDs, topics, UTC cron timings, and cancellations, enforcing the new minimum", async () => {
-  const database = new Kysely<DatabaseSchema>({
-    dialect: createSqliteDialect(openSqlite(":memory:")),
-  });
-  try {
-    await sql`CREATE TABLE cron_messages (id TEXT PRIMARY KEY, chat_id TEXT, thread_id INTEGER, message TEXT, short_elaboration TEXT, interval_unit TEXT, interval_value INTEGER, schedule_key TEXT, created_at TEXT, status TEXT, last_sent_at TEXT, canceled_at TEXT, last_error TEXT)`.execute(
-      database,
-    );
-    for (const [id, unit, value] of [
-      ["hours", "hour", 5],
-      ["weekly", "dayOfWeek", 2],
-      ["daily", "dayOfMonth", 3],
-      ["months", "month", 2],
-      ["fast", "minute", 1],
-      ["wrap", "minute", 7],
-    ] as const) {
-      await sql`INSERT INTO cron_messages VALUES (${id}, '42', 7, 'Hello', 'Reminder', ${unit}, ${value}, ${id}, '2026-01-01T00:00:00.000Z', 'active', NULL, NULL, NULL)`.execute(
-        database,
-      );
-    }
-    await sql`UPDATE cron_messages SET status='canceled', canceled_at='2026-01-02T00:00:00Z' WHERE id='months'`.execute(
-      database,
-    );
-    await migrateSchedules(database);
-    await migrateSchedules(database); // safe on subsequent launches
-    const rows = await database
-      .selectFrom("cron_messages")
-      .selectAll()
-      .execute();
-    strictEqual(rows.length, 6);
-    strictEqual(rows.find((r) => r.id === "months")?.status, "canceled");
-    const hours = rows.find((r) => r.id === "hours");
-    strictEqual(hours?.thread_id, 7);
-    strictEqual(hours?.timezone, "UTC");
-    deepStrictEqual(
-      (
-        await nextOccurrences(
-          {
-            rrule: hours?.rrule ?? "",
-            startsAt: hours?.starts_at ?? "",
-            timezone: "UTC",
-          },
-          Date.parse("2026-11-11T19:00:00Z"),
-          3,
-        )
-      ).map((date) => new Date(date).toISOString()),
-      [
-        "2026-11-11T20:00:00.000Z",
-        "2026-11-12T00:00:00.000Z",
-        "2026-11-12T05:00:00.000Z",
-      ],
-    );
-    for (const id of ["fast", "wrap"]) {
-      const row = rows.find((r) => r.id === id);
-      match(row?.last_error ?? "", /five-minute minimum/);
-      const occurrences = await nextOccurrences(
-        {
-          rrule: row?.rrule ?? "",
-          startsAt: row?.starts_at ?? "",
-          timezone: "UTC",
-        },
-        Date.parse("2026-11-11T00:50:00Z"),
-        3,
-      );
-      for (let i = 1; i < occurrences.length; i++)
-        strictEqual(
-          occurrences[i] - occurrences[i - 1] >= MIN_RECURRENCE_MS,
-          true,
-        );
-    }
-  } finally {
-    await database.destroy();
   }
 });

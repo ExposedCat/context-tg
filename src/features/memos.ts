@@ -1,5 +1,5 @@
 import { createDebug } from "@grammyjs/debug";
-import { type ColumnType, type Generated, type Selectable, sql } from "kysely";
+import type { ColumnType, Generated, Selectable } from "kysely";
 import OpenAI from "openai";
 import type { Context } from "../bot.ts";
 import { formatLocalDateMinute } from "../utils/date.ts";
@@ -62,74 +62,6 @@ const MEMO_PRUNING_RESPONSE_FORMAT = {
     required: ["remove_ids"],
   },
 } as const;
-export async function migrateMemos(database: Database): Promise<void> {
-  await sql`
-    CREATE TABLE IF NOT EXISTS memos (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      chat_id INTEGER NOT NULL,
-      agent_id TEXT NOT NULL,
-      bucket TEXT NOT NULL DEFAULT 'chat',
-      user_id INTEGER,
-      text TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      reviewed_at TEXT
-    )
-  `.execute(database);
-
-  try {
-    await database.schema
-      .alterTable("memos")
-      .addColumn("agent_id", "text", (column) =>
-        column.notNull().defaultTo("normal"),
-      )
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
-  try {
-    await database.schema
-      .alterTable("memos")
-      .addColumn("reviewed_at", "text")
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
-  try {
-    await database.schema
-      .alterTable("memos")
-      .addColumn("bucket", "text", (column) =>
-        column.notNull().defaultTo("chat"),
-      )
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
-  try {
-    await database.schema
-      .alterTable("memos")
-      .addColumn("user_id", "integer")
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-
-  await database.schema
-    .createIndex("memos_chat_agent_created_at_index")
-    .ifNotExists()
-    .on("memos")
-    .columns(["chat_id", "agent_id", "created_at"])
-    .execute();
-
-  await database.schema
-    .createIndex("memos_chat_reviewed_created_at_index")
-    .ifNotExists()
-    .on("memos")
-    .columns(["chat_id", "reviewed_at", "created_at"])
-    .execute();
-}
 
 function nowIso(): string {
   return new Date().toISOString();

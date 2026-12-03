@@ -27,15 +27,12 @@ const {
   getGlobalReasoningEffort,
   getReasoningEffort,
   loadLlmSettings,
-  migrateLlmSettings,
 } = await import("./llm-models.ts");
 const { getMessageIntervalSettings, setMessageInterval } = await import(
   "./message-intervals.ts"
 );
 const { getTrollingMode } = await import("./trolling-mode.ts");
-const { getFinanceMcpEnabled, migrateUserSettings } = await import(
-  "./user-settings.ts"
-);
+const { getFinanceMcpEnabled } = await import("./user-settings.ts");
 
 test("rich configure navigation, persistence and authorization", async () => {
   const database = await initDatabase()();
@@ -294,7 +291,6 @@ test("rich configure navigation, persistence and authorization", async () => {
       html(),
       /Finance MCP <tg-button[^>]+style="success" data="cfg:finance:3:off"/,
     );
-    await migrateUserSettings(database);
     strictEqual(await getFinanceMcpEnabled(database, 3), true);
     calls.length = 0;
     await bot.handleUpdate({
@@ -440,7 +436,6 @@ test("rich configure navigation, persistence and authorization", async () => {
     await click("cfg:effort:big", 1, true, { ...chat, id: -200 });
     match(html(), /style="primary" data="cfg:set:big:low"/);
     await click("cfg:set:big:medium", 1, true, { ...chat, id: -200 });
-    await migrateLlmSettings(database);
     await loadLlmSettings(database);
     await click("cfg:effort:big");
     match(html(), /style="primary" data="cfg:set:big:medium"/);

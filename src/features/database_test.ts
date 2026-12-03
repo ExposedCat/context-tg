@@ -1,9 +1,5 @@
 import { test } from "bun:test";
-import { deepStrictEqual, ok, strictEqual } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { sql } from "kysely";
+import { deepStrictEqual, ok } from "node:assert";
 
 for (const [key, value] of Object.entries({
   BOT_TOKEN: "test",
@@ -19,11 +15,11 @@ for (const [key, value] of Object.entries({
   Bun.env[key] = value;
 
 const { initDatabase } = await import("./database.ts");
+const { createMemoryPersistence } = await import("./store/persistence.ts");
 
 test("startup fails interrupted tasks across chats and preserves completed history", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "context-tg-restart-"));
-  try {
-    const connect = initDatabase(join(directory, "tasks.sqlite"));
+  {
+    const connect = initDatabase(createMemoryPersistence());
     const first = await connect();
     const timestamp = "2026-01-01 12:00:00";
     const statuses = [
@@ -68,27 +64,44 @@ test("startup fails interrupted tasks across chats and preserves completed histo
     } finally {
       await restarted.destroy();
     }
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 });
 
 test("integers beyond 32 bits read back exactly as numbers", async () => {
-  const database = await initDatabase()();
+  const persistence = createMemoryPersistence();
+  const values = [
+    -1001756869879,
+    7969922304,
+    1792588800000,
+    Number.MAX_SAFE_INTEGER,
+  ];
+  const database = await initDatabase(persistence)();
   try {
     // Supergroup id, newer user id, ms timestamp, and the safe-integer edge.
-    for (const value of [
-      -1001756869879,
-      7969922304,
-      1792588800000,
-      Number.MAX_SAFE_INTEGER,
-    ]) {
-      const { rows } = await sql<{
-        value: unknown;
-      }>`select cast(${value} as integer) as value`.execute(database);
-      strictEqual(rows[0].value, value);
-    }
+    for (const [index, value] of values.entries())
+      await database
+        .insertInto("threads")
+        .values({ chat_id: value, message_id: index, thread_id: value })
+        .execute();
   } finally {
     await database.destroy();
+  }
+  const reopened = await initDatabase(persistence)();
+  try {
+    const rows = await reopened
+      .selectFrom("threads")
+      .select(["chat_id", "thread_id"])
+      .orderBy("message_id")
+      .execute();
+    deepStrictEqual(
+      rows.map(({ chat_id }) => chat_id),
+      values,
+    );
+    deepStrictEqual(
+      rows.map(({ thread_id }) => thread_id),
+      values,
+    );
+  } finally {
+    await reopened.destroy();
   }
 });

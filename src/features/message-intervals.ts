@@ -1,4 +1,3 @@
-import { sql } from "kysely";
 import type { Database } from "./database.ts";
 
 /** Automatic responses that fire every N messages in a chat. */
@@ -47,7 +46,7 @@ export async function advanceMessageInterval(
 
     const row = await transaction
       .updateTable(table)
-      .set({ message_count: sql<number>`message_count + 1` })
+      .set((eb) => ({ message_count: eb("message_count", "+", 1) }))
       .where("chat_id", "=", chatId)
       .returning(["message_count", "interval_message_count", "enabled"])
       .executeTakeFirst();

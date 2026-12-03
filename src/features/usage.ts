@@ -1,5 +1,5 @@
 import type { TranslateFunction } from "@grammyjs/i18n";
-import { type Generated, sql } from "kysely";
+import type { Generated } from "kysely";
 import type { Context } from "../bot.ts";
 import { isBotAdmin, isBotAdminId } from "./authorization.ts";
 import type { Database } from "./database.ts";
@@ -47,41 +47,6 @@ const CREDIT_PRICES = {
   voice_transcription: 0.1,
 } as const;
 
-export async function migrateUsage(database: Database) {
-  // New accounting starts fresh; legacy per-kind history stays untouched.
-  await database.schema
-    .createTable("credit_limits")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.primaryKey())
-    .addColumn("quota", "integer", (c) => c.notNull())
-    .addColumn("unlimited", "integer", (c) => c.notNull().defaultTo(0))
-    .execute();
-  await database.schema
-    .createTable("credit_usage")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.notNull())
-    .addColumn("usage_date", "text", (c) => c.notNull())
-    .addColumn("used", "integer", (c) => c.notNull().defaultTo(0))
-    .addColumn("text_tokens", "integer", (c) => c.notNull().defaultTo(0))
-    .addPrimaryKeyConstraint("credit_usage_pk", ["chat_id", "usage_date"])
-    .execute();
-  const tables = await database.introspection.getTables();
-  if (
-    !tables
-      .find((table) => table.name === "credit_usage")
-      ?.columns.some((column) => column.name === "text_tokens")
-  ) {
-    await database.schema
-      .alterTable("credit_usage")
-      .addColumn("text_tokens", "integer", (c) => c.notNull().defaultTo(0))
-      .execute();
-  }
-  // Reservations are obsolete. Drop legacy holds without changing balances.
-  await database.schema
-    .dropTable("credit_text_reservations")
-    .ifExists()
-    .execute();
-}
 export function getUsageDate(date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
@@ -122,6 +87,56 @@ export async function hasUsageRemaining(
   return status.unlimited || status.used < status.quota;
 }
 
+/** Text tokens the chat can still spend today. */
+async function getRemainingTextTokens(
+  database: Database,
+  chatId: number,
+  date: string,
+): Promise<number> {
+  const [limit, usage] = await Promise.all([
+    database
+      .selectFrom("credit_limits")
+      .selectAll()
+      .where("chat_id", "=", chatId)
+      .executeTakeFirst(),
+    database
+      .selectFrom("credit_usage")
+      .selectAll()
+      .where("chat_id", "=", chatId)
+      .where("usage_date", "=", date)
+      .executeTakeFirst(),
+  ]);
+  if (limit?.unlimited === 1) return Number.MAX_SAFE_INTEGER;
+  const quota = limit?.quota ?? defaultQuota(chatId);
+  return (
+    quota * TOKENS_PER_CREDIT -
+    ((usage?.used ?? 0) * TOKENS_PER_CREDIT + (usage?.text_tokens ?? 0))
+  );
+}
+
+async function addUsage(
+  database: Database,
+  chatId: number,
+  date: string,
+  { used = 0, textTokens = 0 }: { used?: number; textTokens?: number },
+): Promise<void> {
+  await database
+    .insertInto("credit_usage")
+    .values({
+      chat_id: chatId,
+      usage_date: date,
+      used,
+      text_tokens: textTokens,
+    })
+    .onConflict((conflict) =>
+      conflict.columns(["chat_id", "usage_date"]).doUpdateSet((eb) => ({
+        used: eb("credit_usage.used", "+", used),
+        text_tokens: eb("credit_usage.text_tokens", "+", textTokens),
+      })),
+    )
+    .execute();
+}
+
 export function getUsageOwner(ctx: Context, guest = false): number {
   if (!ctx.chat) throw new Error("Credit usage requires a chat.");
   if (guest && ctx.chat.type === "private") {
@@ -130,14 +145,6 @@ export function getUsageOwner(ctx: Context, guest = false): number {
     return ctx.from.id;
   }
   return ctx.chat.id;
-}
-
-function availableTextTokens(chatId: number, date: string) {
-  const n = TOKENS_PER_CREDIT;
-  return sql<number>`cast(case when coalesce((select unlimited from credit_limits where chat_id = ${chatId}), 0) = 1
-    then 9007199254740991 else
-    coalesce((select quota from credit_limits where chat_id = ${chatId}), ${defaultQuota(chatId)}) * ${n}
-    - coalesce((select used * ${n} + text_tokens from credit_usage where chat_id = ${chatId} and usage_date = ${date}), 0) end as real)`;
 }
 
 export function createTextCreditCharge(
@@ -162,22 +169,12 @@ export function createTextCreditCharge(
       const result = await ctx.database.transaction().execute(async (db) => {
         const date = getUsageDate();
         const status = await getUsageStatus(db, chatId, date);
-        const balance = await sql<{
-          remaining: number;
-        }>`select ${availableTextTokens(chatId, date)} as remaining`.execute(
-          db,
-        );
-        const remaining = balance.rows[0].remaining;
+        const remaining = await getRemainingTextTokens(db, chatId, date);
         const charged = status.unlimited
           ? tokens
           : Math.min(tokens, Math.max(0, remaining));
-        if (charged > 0) {
-          await sql`insert into credit_usage (chat_id, usage_date, used, text_tokens)
-            values (${chatId}, ${date}, 0, ${charged})
-            on conflict (chat_id, usage_date) do update set text_tokens = credit_usage.text_tokens + ${charged}`.execute(
-            db,
-          );
-        }
+        if (charged > 0)
+          await addUsage(db, chatId, date, { textTokens: charged });
         return {
           charged,
           unlimited: status.unlimited,
@@ -206,18 +203,17 @@ export async function consumeUsage(
   if (!Number.isSafeInteger(amount) || amount <= 0)
     throw new Error("Invalid credit amount.");
   const date = getUsageDate();
-  // Conditional UPSERT keeps ordinary parallel calls within the same balance.
-  const remaining = availableTextTokens(chatId, date);
-  const result = await sql<{
-    used: number;
-  }>`insert into credit_usage (chat_id, usage_date, used)
-    select ${chatId}, ${date}, ${amount} where ${amount} * ${TOKENS_PER_CREDIT} <= ${remaining}
-    on conflict (chat_id, usage_date) do update set used = credit_usage.used + ${amount}
-    returning used`.execute(database);
-  return {
-    ...(await getUsageStatus(database, chatId, date)),
-    ok: result.rows.length > 0,
-  };
+  // The transaction keeps parallel calls within the same balance.
+  const ok = await database.transaction().execute(async (db) => {
+    if (
+      amount * TOKENS_PER_CREDIT >
+      (await getRemainingTextTokens(db, chatId, date))
+    )
+      return false;
+    await addUsage(db, chatId, date, { used: amount });
+    return true;
+  });
+  return { ...(await getUsageStatus(database, chatId, date)), ok };
 }
 async function consumeTextTokens(
   database: Database,
@@ -225,17 +221,12 @@ async function consumeTextTokens(
   tokens: number,
 ) {
   const date = getUsageDate();
-  const remaining = availableTextTokens(chatId, date);
-  const result = await sql<{
-    used: number;
-  }>`insert into credit_usage (chat_id, usage_date, used, text_tokens)
-    select ${chatId}, ${date}, 0, ${tokens} where ${tokens} <= ${remaining}
-    on conflict (chat_id, usage_date) do update set text_tokens = credit_usage.text_tokens + ${tokens}
-    returning used`.execute(database);
-  return {
-    ...(await getUsageStatus(database, chatId, date)),
-    ok: result.rows.length > 0,
-  };
+  const ok = await database.transaction().execute(async (db) => {
+    if (tokens > (await getRemainingTextTokens(db, chatId, date))) return false;
+    await addUsage(db, chatId, date, { textTokens: tokens });
+    return true;
+  });
+  return { ...(await getUsageStatus(database, chatId, date)), ok };
 }
 export function createCreditCharge(ctx: Context, guest = false): CreditCharge {
   if (isBotAdmin(ctx)) return async () => {};
@@ -320,9 +311,7 @@ export async function handleUsageCommand(
       })
       .onConflict((c) =>
         c.column("chat_id").doUpdateSet((eb) => ({
-          quota: isToggle
-            ? eb.ref("credit_limits.quota")
-            : sql<number>`max(0, credit_limits.quota + ${delta})`,
+          quota: isToggle ? eb.ref("credit_limits.quota") : quota,
           unlimited: isToggle
             ? Number(arg[0] === "+")
             : eb.ref("credit_limits.unlimited"),

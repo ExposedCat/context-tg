@@ -48,7 +48,8 @@ function getPositiveIntegerEnv(name: string, fallback: number): number {
 export const APP_ENV = {
   BOT_TOKEN: getRequiredEnv("BOT_TOKEN"),
   ADMIN_ID: getRequiredNumberEnv("ADMIN_ID"),
-  SQLITE_PATH: getRequiredEnv("SQLITE_PATH"),
+  // Only the one-time state import reads the legacy SQLite database.
+  SQLITE_PATH: getOptionalEnv("SQLITE_PATH") ?? "data/context-tg.sqlite",
   MEDIA_CACHE_CHAT_ID: getOptionalNumberEnv("MEDIA_CACHE_CHAT_ID"),
   LLM_BASE_URL: getRequiredEnv("LLM_BASE_URL"),
   LLM_API_KEY: getRequiredEnv("LLM_API_KEY"),
@@ -81,4 +82,6 @@ export const APP_ENV = {
   OPENSEARCH_AUTHORIZATION: getOptionalEnv("OPENSEARCH_AUTHORIZATION"),
   OPENSEARCH_MESSAGES_INDEX:
     getOptionalEnv("OPENSEARCH_MESSAGES_INDEX") ?? "context-messages-v1",
+  OPENSEARCH_STORE_PREFIX:
+    getOptionalEnv("OPENSEARCH_STORE_PREFIX") ?? "context-store",
 } as const;

@@ -1,16 +1,13 @@
 import { test } from "bun:test";
 import { deepStrictEqual, strictEqual } from "node:assert";
 import type { Api } from "grammy";
-import { Kysely } from "kysely";
-import type { Database, DatabaseSchema } from "../database.ts";
-import { migrateImages, saveImageFileId } from "../images.ts";
+import { type Database, initDatabase } from "../database.ts";
+import { saveImageFileId } from "../images.ts";
 import {
   listActiveCronMessages,
   listActiveScheduledMessages,
-  migrateSchedules,
   sendScheduledRichMessage,
 } from "../schedules.ts";
-import { createSqliteDialect, openSqlite } from "../sqlite.ts";
 import {
   executeCancelScheduledMessage,
   executeCronMessage,
@@ -21,13 +18,7 @@ const CHAT_ID = 42;
 const TOOL_CONTEXT = { chatId: CHAT_ID, messageId: 1 };
 
 async function createTestDatabase(): Promise<Database> {
-  const database = new Kysely<DatabaseSchema>({
-    dialect: createSqliteDialect(openSqlite(":memory:")),
-  });
-
-  await migrateSchedules(database);
-  await migrateImages(database);
-  return database;
+  return await initDatabase()();
 }
 
 test("scheduled messages resolve saved images through rich messages", async () => {

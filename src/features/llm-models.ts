@@ -27,10 +27,6 @@ type ReasoningSettingKey = "reasoning" | `reasoning:${LlmDeploymentId}`;
 type LlmSettingKey = ReasoningSettingKey | LlmModelSettingKey;
 
 const loadedReasoningSettings = new Map<string, ReasoningSetting>();
-const OBSOLETE_WEB_SEARCH_SETTING_KEYS = [
-  "websearch",
-  ...LLM_DEPLOYMENT_OPTIONS.map((deployment) => `websearch:${deployment.id}`),
-] as const;
 
 function isReasoningEffort(value: string): value is ReasoningEffort {
   return (
@@ -89,38 +85,6 @@ export async function persistLlmDeploymentName(
   await persistLlmSetting(database, getLlmModelSettingKey(id), deploymentName);
   setLlmDeploymentName(id, deploymentName);
   return deploymentName;
-}
-
-export async function migrateLlmSettings(database: LlmSettingsDatabase) {
-  await database.schema
-    .createTable("llm_settings")
-    .ifNotExists()
-    .addColumn("key", "text", (column) => column.primaryKey().notNull())
-    .addColumn("value", "text")
-    .execute();
-
-  await database.schema
-    .createTable("chat_llm_settings")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (column) => column.notNull())
-    .addColumn("deployment", "text", (column) => column.notNull())
-    .addColumn("key", "text", (column) => column.notNull())
-    .addColumn("value", "text")
-    .addPrimaryKeyConstraint("chat_llm_settings_primary_key", [
-      "chat_id",
-      "deployment",
-      "key",
-    ])
-    .execute();
-
-  await database
-    .deleteFrom("llm_settings")
-    .where("key", "in", OBSOLETE_WEB_SEARCH_SETTING_KEYS)
-    .execute();
-  await database
-    .deleteFrom("chat_llm_settings")
-    .where("key", "=", "websearch")
-    .execute();
 }
 
 export async function loadLlmSettings(database: LlmSettingsDatabase) {

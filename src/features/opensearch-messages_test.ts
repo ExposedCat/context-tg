@@ -122,7 +122,7 @@ test.skipIf(!testUrl)(
         0,
         false,
       );
-      deepStrictEqual(await migrateMessageArchive(Bun.env.SQLITE_PATH, false), {
+      deepStrictEqual(await migrateMessageArchive(db, false), {
         qdrant: 517,
         sqlite: 3,
         messages: 516,
@@ -347,10 +347,7 @@ test.skipIf(!testUrl)(
       archiveAvailable = true;
       strictEqual(sourceRequests, requestsAtCutover);
 
-      await rejects(
-        migrateMessageArchive(Bun.env.SQLITE_PATH, false),
-        /already verified/,
-      );
+      await rejects(migrateMessageArchive(db, false), /already verified/);
     } finally {
       globalThis.fetch = actualFetch;
       qdrant.stop(true);

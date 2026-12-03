@@ -60,30 +60,6 @@ export function stripRichMessageImages(markdown: string): string {
     .trim();
 }
 
-export async function migrateImages(database: Database): Promise<void> {
-  await database.schema
-    .createTable("images")
-    .ifNotExists()
-    .addColumn("id", "text", (column) => column.primaryKey().notNull())
-    .addColumn("file_id", "text", (column) => column.notNull())
-    .addColumn("media_type", "text", (column) =>
-      column.notNull().defaultTo("photo"),
-    )
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .execute();
-
-  try {
-    await database.schema
-      .alterTable("images")
-      .addColumn("media_type", "text", (column) =>
-        column.notNull().defaultTo("photo"),
-      )
-      .execute();
-  } catch {
-    // Column already exists on fresh or previously migrated databases.
-  }
-}
-
 function getHttpUrl(value: string | undefined): string | undefined {
   if (!value) {
     return undefined;

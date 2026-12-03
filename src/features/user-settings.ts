@@ -5,17 +5,6 @@ export type UserSettingsTable = {
   finance_mcp_enabled: number;
 };
 
-export async function migrateUserSettings(database: Database): Promise<void> {
-  await database.schema
-    .createTable("user_settings")
-    .ifNotExists()
-    .addColumn("user_id", "integer", (column) => column.primaryKey())
-    .addColumn("finance_mcp_enabled", "integer", (column) =>
-      column.notNull().defaultTo(0),
-    )
-    .execute();
-}
-
 export async function getFinanceMcpEnabled(
   database: Database,
   userId: number,

@@ -2,7 +2,6 @@ import { test } from "bun:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { I18n } from "@grammyjs/i18n";
 import { Api, Context as GrammyContext } from "grammy";
-import { sql } from "kysely";
 import type { Context } from "../bot.ts";
 
 const TEST_ENV = {
@@ -504,7 +503,7 @@ test("messages dropped for missing mentions still emit analytics once", async ()
 });
 
 test("trigger aliases persist through replies and update on explicit triggers", async () => {
-  const { getThread, migrateThreads } = await import("./threads.ts");
+  const { getThread } = await import("./threads.ts");
   const { setLlmDeploymentName } = await import("./llm-deployments.ts");
   const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
@@ -551,13 +550,6 @@ test("trigger aliases persist through replies and update on explicit triggers", 
   }) as typeof fetch;
 
   try {
-    // Simulate upgrading a database created before aliases were stored.
-    await database.schema
-      .alterTable("threads")
-      .dropColumn("agent_name")
-      .execute();
-    await migrateThreads(database);
-    await migrateThreads(database);
     setLlmDeploymentName("big", "test-model");
     const cases = [
       { text: "ЛЕЙЛО: hello", name: "лейло", agent: "normal" },
@@ -616,7 +608,7 @@ test("trigger aliases persist through replies and update on explicit triggers", 
         // Simulate replying to a message saved before Tofu was removed.
         await database
           .updateTable("threads")
-          .set({ agent_id: sql`'tofu'`, agent_name: "tofu laylo" })
+          .set({ agent_id: "tofu" as never, agent_name: "tofu laylo" })
           .where("chat_id", "=", chat.id)
           .where("message_id", "=", sentMessageId)
           .execute();
@@ -906,7 +898,7 @@ test("group replies retain their parent and history scope with Smart replies ena
 test("DMs preserve normal continuation, topics, photos, and reply branches with Smart replies enabled", async () => {
   const { createPrivateTopicMiddleware } = await import("./private-topics.ts");
   const resolvePrivateTopic = createPrivateTopicMiddleware();
-  const { getThread, migrateThreads } = await import("./threads.ts");
+  const { getThread } = await import("./threads.ts");
   const { prepareProactiveAgentResponse } = await import("./chat.ts");
   const maybeSendProactiveAgentResponse = async (
     ...args: Parameters<typeof prepareProactiveAgentResponse>
@@ -1262,7 +1254,6 @@ test("DMs preserve normal continuation, topics, photos, and reply branches with 
       }
       if (test.previous && test.topic === 7) ok(input.includes("alpha secret"));
       // Re-running migrations must keep persisted topic continuation links.
-      await migrateThreads(database);
     }
     strictEqual(
       await database

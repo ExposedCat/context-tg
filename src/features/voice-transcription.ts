@@ -49,20 +49,6 @@ type VoiceMessage = {
 const logError = createDebug("app:voice:error");
 const pendingTranscriptions = new Map<string, Promise<string | undefined>>();
 
-export async function migrateVoiceTranscriptions(
-  database: Database,
-): Promise<void> {
-  await database.schema
-    .createTable("voice_transcriptions")
-    .ifNotExists()
-    .addColumn("file_unique_id", "text", (column) =>
-      column.primaryKey().notNull(),
-    )
-    .addColumn("text", "text", (column) => column.notNull())
-    .addColumn("created_at", "text", (column) => column.notNull())
-    .execute();
-}
-
 function getVoice(
   message: VoiceMessage | undefined,
 ): TelegramVoice | undefined {

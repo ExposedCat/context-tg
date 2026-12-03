@@ -19,38 +19,6 @@ export type CalendarWatchTable = {
   last_polled_at: number;
 };
 
-export async function migrateCalendarOperations(
-  database: Database,
-): Promise<void> {
-  await database.schema
-    .createTable("calendar_event_archives")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.notNull())
-    .addColumn("calendar_id", "text", (c) => c.notNull())
-    .addColumn("event_id", "text", (c) => c.notNull())
-    .addColumn("resource_json", "text", (c) => c.notNull())
-    .addColumn("saved_at", "integer", (c) => c.notNull())
-    .addPrimaryKeyConstraint("calendar_event_archives_pk", [
-      "chat_id",
-      "calendar_id",
-      "event_id",
-    ])
-    .execute();
-  await database.schema
-    .createTable("calendar_watches")
-    .ifNotExists()
-    .addColumn("chat_id", "integer", (c) => c.notNull())
-    .addColumn("calendar_id", "text", (c) => c.notNull())
-    .addColumn("verification_id", "text", (c) => c.notNull())
-    .addColumn("registration_id", "text", (c) => c.notNull())
-    .addColumn("thread_id", "integer")
-    .addColumn("enabled", "integer", (c) => c.notNull().defaultTo(0))
-    .addColumn("sync_token", "text")
-    .addColumn("last_polled_at", "integer", (c) => c.notNull().defaultTo(0))
-    .addPrimaryKeyConstraint("calendar_watches_pk", ["chat_id", "calendar_id"])
-    .execute();
-}
-
 export async function archiveCalendarEvent(
   database: Database,
   chatId: number,
