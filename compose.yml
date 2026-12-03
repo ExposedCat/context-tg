@@ -9,6 +9,7 @@ services:
       DEBUG: app:*:warn,app:*:error
       OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-ingester:4318
       QDRANT_URL: http://qdrant:6333
+      OPENSEARCH_URL: http://opensearch:9200
       SEARXNG_URL: http://searxng:8080
       FINANCE_MCP_URL: ${FINANCE_MCP_URL:-http://eyri_app:8000/mcp}
       TZ: Europe/Prague
@@ -17,6 +18,7 @@ services:
       - ./data:/app/data:Z
       - ./secrets:/run/secrets/context:ro,Z
     depends_on:
+      - opensearch
       - searxng
     networks:
       - default
@@ -37,13 +39,11 @@ services:
 
   opensearch:
     image: docker.io/opensearchproject/opensearch:3.6.0
-    profiles:
-      - archive
     environment:
       discovery.type: single-node
       DISABLE_INSTALL_DEMO_CONFIG: "true"
       DISABLE_SECURITY_PLUGIN: "true"
-      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
     volumes:
       - opensearch_data:/usr/share/opensearch/data
     networks:

@@ -676,17 +676,16 @@ chat and the requested topic scope.
 
 ### Moving the archive to OpenSearch
 
-1. Start an OpenSearch instance. The optional Compose service is available
-   with `docker compose --profile archive up -d opensearch`. It stays on
-   the internal Compose network with no published port. Use an authenticated
-   private endpoint if OpenSearch runs outside that network.
+1. Start OpenSearch. Compose runs it as the `opensearch` service on an
+   internal network with no published port, and sets `OPENSEARCH_URL` to
+   `http://opensearch:9200` for the bot. Use an authenticated private
+   endpoint if OpenSearch runs elsewhere.
 2. Stop the bot and any other archive writers. Keep the existing SQLite file
-   and Qdrant collection backed up. Set `OPENSEARCH_URL` (Compose uses
-   `http://opensearch:9200`), `OPENSEARCH_MESSAGES_INDEX`, and the existing
-   SQLite and Qdrant connection settings for the importer.
+   and Qdrant collection backed up. The importer reads the existing SQLite and
+   Qdrant connection settings and writes to `OPENSEARCH_MESSAGES_INDEX`.
 3. Run `bun run migrate:message-archive --sources-stopped`. For Compose, run
-   the equivalent command inside the bot container with
-   `docker compose --profile archive run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
+   it inside the bot container with
+   `docker compose run --rm --no-deps bot bun run migrate:message-archive --sources-stopped`.
    Only use `--empty-qdrant` for a new installation with no Qdrant source.
 4. Start the bot with `OPENSEARCH_URL` set. Startup requires the import
    verification marker in OpenSearch. The legacy Qdrant service can be
@@ -697,6 +696,8 @@ exact copy of each Qdrant point and SQLite journal row, including its original
 metadata, vectors, and deletion markers. It checks each write by reading the
 document back and compares source and target totals before marking the index
 verified. SQLite edits and deletions take precedence in the searchable view.
+Imported messages without a compatible 768-dimension vector are re-embedded
+by the bot in batches of up to 400 until none remain.
 Use a fresh index name if the source changed after a failed import. Messages
 that were never captured, or Telegram metadata never saved by an older
 version, require a separate historical source to recover.
