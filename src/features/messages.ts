@@ -269,6 +269,9 @@ const RRF_RANK_CONSTANT = 60;
 const MESSAGE_INDEX_TIMEOUT_MS = 15_000;
 const MESSAGE_INDEX_RETRY_MS = 30_000;
 const MESSAGE_INDEX_RETRY_BATCH_SIZE = 16;
+// Imported messages are embedded in batches until none are due.
+const IMPORTED_EMBEDDING_BATCH_SIZE = 400;
+const TEXT_EMBEDDING_REQUEST_SIZE = 100;
 const MAX_EMBEDDED_IMAGES_PER_MESSAGE = 10;
 const EMBEDDABLE_IMAGE_MIME_TYPES = new Set([
   "image/jpeg",
@@ -907,10 +910,10 @@ async function embedMessageForHistory(
       return vectors[0];
     }
 
-    const text = `${payload.sender_name}: ${payload.text}`.trim();
+    const text = getHistoryEmbeddingText(payload);
     if (!text) return undefined;
     const vectors = await requestCloudflareEmbeddings(
-      { input: [`title: none | text: ${text}`] },
+      { input: [text] },
       signal,
     );
     return vectors[0];
@@ -923,6 +926,66 @@ async function embedMessageForHistory(
     );
     return undefined;
   }
+}
+
+function getHistoryEmbeddingText(payload: MessageMetadata): string | undefined {
+  const text = `${payload.sender_name}: ${payload.text}`.trim();
+  return text ? `title: none | text: ${text}` : undefined;
+}
+
+/**
+ * Embeds several stored messages. Text-only messages share batched requests;
+ * messages with images are embedded one by one. A failed request leaves its
+ * messages without a vector.
+ */
+async function embedMessagesForHistory(
+  payloads: readonly MessageMetadata[],
+  api?: Api,
+): Promise<(number[] | undefined)[]> {
+  const vectors: (number[] | undefined)[] = payloads.map(() => undefined);
+  const texts: { index: number; text: string }[] = [];
+  const multimodal: number[] = [];
+  for (const [index, payload] of payloads.entries()) {
+    if (api && getEmbeddableImageAttachments(payload.media).length > 0) {
+      multimodal.push(index);
+      continue;
+    }
+    const text = getHistoryEmbeddingText(payload);
+    if (text) texts.push({ index, text });
+  }
+
+  const chunks: (typeof texts)[] = [];
+  for (
+    let start = 0;
+    start < texts.length;
+    start += TEXT_EMBEDDING_REQUEST_SIZE
+  )
+    chunks.push(texts.slice(start, start + TEXT_EMBEDDING_REQUEST_SIZE));
+
+  await Promise.all([
+    ...chunks.map(async (chunk) => {
+      try {
+        const result = await requestCloudflareEmbeddings(
+          { input: chunk.map(({ text }) => text) },
+          AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS * 2),
+        );
+        if (result.length !== chunk.length)
+          throw new Error("Embedding service returned an incomplete batch.");
+        for (const [position, { index }] of chunk.entries())
+          vectors[index] = result[position];
+      } catch (error) {
+        logError("Batched message embeddings failed; will retry", {
+          count: chunk.length,
+          error,
+        });
+      }
+    }),
+    ...multimodal.map(async (index) => {
+      const payload = payloads[index];
+      if (payload) vectors[index] = await embedMessageForHistory(payload, api);
+    }),
+  ]);
+  return vectors;
 }
 
 function getMessageThreadId(message: RememberedMessage): number | undefined {
@@ -1641,12 +1704,6 @@ export function startMessageIndexDispatcher(
             : [queueMessageIndex(database, chat_id, message_id, api)],
         ),
       );
-      if (APP_ENV.OPENSEARCH_URL)
-        await embedImportedMessages(
-          MESSAGE_INDEX_RETRY_BATCH_SIZE,
-          (message) => embedMessageForHistory(message, api),
-          MESSAGE_INDEX_RETRY_MS,
-        );
     } catch (error) {
       logError("Failed to retry pending Telegram messages", { error });
     } finally {
@@ -1655,6 +1712,33 @@ export function startMessageIndexDispatcher(
   };
   void retryPending();
   setInterval(() => void retryPending(), MESSAGE_INDEX_RETRY_MS).unref();
+  if (APP_ENV.OPENSEARCH_URL) startImportedEmbeddingDispatcher(api);
+}
+
+function startImportedEmbeddingDispatcher(api?: Api): void {
+  let running = false;
+  const drain = async () => {
+    if (running) return;
+    running = true;
+    try {
+      // Keep going while full batches embed cleanly; failures wait for the
+      // next tick.
+      for (;;) {
+        const { due, embedded } = await embedImportedMessages(
+          IMPORTED_EMBEDDING_BATCH_SIZE,
+          (messages) => embedMessagesForHistory(messages, api),
+          MESSAGE_INDEX_RETRY_MS,
+        );
+        if (due < IMPORTED_EMBEDDING_BATCH_SIZE || embedded < due) break;
+      }
+    } catch (error) {
+      logError("Failed to embed imported messages", { error });
+    } finally {
+      running = false;
+    }
+  };
+  void drain();
+  setInterval(() => void drain(), MESSAGE_INDEX_RETRY_MS).unref();
 }
 
 function isChatMessage(

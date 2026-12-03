@@ -1,3 +1,4 @@
+import { delay } from "../utils/async.ts";
 import { APP_ENV } from "./env.ts";
 import type {
   MessageJournalTable,
@@ -47,18 +48,18 @@ export async function archiveRequest<T>(
   const response = await fetch(`${url.replace(/\/+$/, "")}${path}`, {
     method,
     headers: {
-      "content-type":
-        path === "/_bulk" ? "application/x-ndjson" : "application/json",
+      "content-type": path.startsWith("/_bulk")
+        ? "application/x-ndjson"
+        : "application/json",
       ...(APP_ENV.OPENSEARCH_AUTHORIZATION
         ? { authorization: APP_ENV.OPENSEARCH_AUTHORIZATION }
         : {}),
     },
-    body:
-      path === "/_bulk"
-        ? String(body)
-        : body === undefined
-          ? undefined
-          : JSON.stringify(body),
+    body: path.startsWith("/_bulk")
+      ? String(body)
+      : body === undefined
+        ? undefined
+        : JSON.stringify(body),
     signal: AbortSignal.timeout(30_000),
   });
   const result = await response.json();
@@ -84,12 +85,34 @@ export function archiveMessageId(chatId: number, messageId: number): string {
   return `message:${chatId}:${messageId}`;
 }
 
-export async function requireVerifiedMessageArchive(): Promise<void> {
-  const result = await archiveRequest<{ _source: { verified?: boolean } }>(
-    archivePath(`/_doc/${ARCHIVE_MIGRATION_ID}`),
-  );
-  if (result._source.verified !== true)
-    throw new Error("Message archive migration has not been verified.");
+/**
+ * Requires the import verification marker. Waits while OpenSearch is starting
+ * or unreachable, but fails at once when it answers without the marker.
+ */
+export async function requireVerifiedMessageArchive(
+  attempts = 60,
+  retryDelayMs = 2_000,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    let result: { _source: { verified?: boolean } };
+    try {
+      result = await archiveRequest(
+        archivePath(`/_doc/${ARCHIVE_MIGRATION_ID}`),
+      );
+    } catch (error) {
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number(error.status)
+          : undefined;
+      if (attempt >= attempts || (status !== undefined && status < 500))
+        throw error;
+      await delay(retryDelayMs);
+      continue;
+    }
+    if (result._source.verified !== true)
+      throw new Error("Message archive migration has not been verified.");
+    return;
+  }
 }
 
 export async function getArchiveMessage(
@@ -120,7 +143,8 @@ const keyword = { type: "keyword" };
 
 export function messageArchiveMapping() {
   return {
-    settings: { "index.knn": true },
+    // Raw source copies keep large legacy vectors, so favor compact storage.
+    settings: { "index.knn": true, "index.codec": "best_compression" },
     mappings: {
       dynamic: false,
       properties: {
@@ -244,16 +268,34 @@ export async function attachMessageVector(
   );
 }
 
+const embedImportedScript = `
+  if (ctx._source.revision != params.revision || ctx._source.embedding_due_at == null) {
+    ctx.op = 'noop';
+  } else if (params.vector == null) {
+    ctx._source.embedding_due_at = params.retry_at;
+  } else {
+    ctx._source.vector = params.vector;
+    ctx._source.remove('embedding_due_at');
+  }
+`;
+
+/**
+ * Embeds imported messages whose stored vector is missing or incompatible.
+ * Returns how many were due in this batch and how many received a vector.
+ */
 export async function embedImportedMessages(
   limit: number,
-  embed: (message: MessageMetadata) => Promise<number[] | undefined>,
+  embed: (
+    messages: MessageMetadata[],
+  ) => Promise<readonly (number[] | undefined)[]>,
   retryDelay: number,
-): Promise<void> {
+): Promise<{ due: number; embedded: number }> {
   const result = await archiveRequest<SearchResponse<ArchiveMessage>>(
     archivePath("/_search?allow_partial_search_results=false"),
     {
       size: limit,
       sort: [{ embedding_due_at: "asc" }],
+      _source: { includes: ["revision", "message"] },
       query: {
         bool: {
           filter: [
@@ -266,35 +308,47 @@ export async function embedImportedMessages(
   );
   if (result.timed_out)
     throw new Error("OpenSearch embedding queue query timed out.");
-  await Promise.all(
-    result.hits.hits.map(async ({ _id, _source }) => {
-      if (!_source.revision || !_source.message)
-        throw new Error(`Invalid embedding job: ${_id}`);
-      const vector = await embed(_source.message);
-      await archiveRequest(
-        archivePath(`/_update/${_id}?retry_on_conflict=5&refresh=wait_for`),
-        {
-          script: {
-            source: `
-          if (ctx._source.revision != params.revision || ctx._source.embedding_due_at == null) {
-            ctx.op = 'noop';
-          } else if (params.vector == null) {
-            ctx._source.embedding_due_at = params.retry_at;
-          } else {
-            ctx._source.vector = params.vector;
-            ctx._source.remove('embedding_due_at');
-          }
-        `,
-            params: {
-              revision: _source.revision,
-              vector: vector ?? null,
-              retry_at: Date.now() + retryDelay,
-            },
-          },
-        },
-      );
+  const jobs = result.hits.hits.map(({ _id, _source }) => {
+    if (!_source.revision || !_source.message)
+      throw new Error(`Invalid embedding job: ${_id}`);
+    return { id: _id, revision: _source.revision, message: _source.message };
+  });
+  if (jobs.length === 0) return { due: 0, embedded: 0 };
+
+  const vectors = await embed(jobs.map(({ message }) => message));
+  const retryAt = Date.now() + retryDelay;
+  const lines = jobs.flatMap(({ id, revision }, index) => [
+    JSON.stringify({
+      update: {
+        _index: APP_ENV.OPENSEARCH_MESSAGES_INDEX,
+        _id: id,
+        retry_on_conflict: 5,
+      },
     }),
-  );
+    JSON.stringify({
+      script: {
+        source: embedImportedScript,
+        params: {
+          revision,
+          vector: vectors[index] ?? null,
+          retry_at: retryAt,
+        },
+      },
+    }),
+  ]);
+  const response = await archiveRequest<{
+    errors: boolean;
+    items: { update: { _id: string; status: number } }[];
+  }>("/_bulk?refresh=wait_for", `${lines.join("\n")}\n`);
+  const failed = response.items.filter(({ update }) => update.status >= 300);
+  if (response.errors || failed.length > 0)
+    throw new Error(
+      `OpenSearch rejected ${failed.length} embedding updates, starting with ${failed[0]?.update._id}.`,
+    );
+  return {
+    due: jobs.length,
+    embedded: vectors.filter((vector) => vector !== undefined).length,
+  };
 }
 
 function term(field: string, value: string | number | boolean): SearchClause {

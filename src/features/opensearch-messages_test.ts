@@ -90,6 +90,7 @@ test.skipIf(!testUrl)(
       archivePath,
       archiveRequest,
       attachMessageVector,
+      embedImportedMessages,
       requireVerifiedMessageArchive,
     } = await import("./opensearch-messages.ts");
     const { executeGetMessageContext } = await import("./llm-tools/chat.ts");
@@ -128,6 +129,38 @@ test.skipIf(!testUrl)(
         archivePath("/_doc/source:qdrant:original"),
       );
       deepStrictEqual(copied._source.point, points[0]);
+
+      // Points without a compatible vector are re-embedded in batches.
+      const batchSizes: number[] = [];
+      const embedBatch = async (messages: { message_id: number }[]) => {
+        batchSizes.push(messages.length);
+        return messages.map(({ message_id }) =>
+          message_id === 100 ? undefined : vector,
+        );
+      };
+      deepStrictEqual(await embedImportedMessages(400, embedBatch, 60_000), {
+        due: 400,
+        embedded: 399,
+      });
+      deepStrictEqual(await embedImportedMessages(400, embedBatch, 60_000), {
+        due: 110,
+        embedded: 110,
+      });
+      deepStrictEqual(await embedImportedMessages(400, embedBatch, 60_000), {
+        due: 0,
+        embedded: 0,
+      });
+      deepStrictEqual(batchSizes, [400, 110]);
+      const retried = await archiveRequest<{
+        _source: { vector?: number[]; embedding_due_at?: number };
+      }>(archivePath(`/_doc/message:${chatId}:100`));
+      strictEqual(retried._source.vector, undefined);
+      ok((retried._source.embedding_due_at ?? 0) > Date.now());
+      const embedded = await archiveRequest<{
+        _source: { vector?: number[]; embedding_due_at?: number };
+      }>(archivePath(`/_doc/message:${chatId}:101`));
+      deepStrictEqual(embedded._source.vector, vector);
+      strictEqual(embedded._source.embedding_due_at, undefined);
       const requestsAtCutover = sourceRequests;
       qdrant.stop();
       await rejects(
