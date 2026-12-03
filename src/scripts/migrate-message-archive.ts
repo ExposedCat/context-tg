@@ -121,6 +121,17 @@ function checkedMessage(
   );
 }
 
+// Telegram never addresses message 0. Guest commands were stored that way;
+// they keep their raw source copy but get no message document.
+function isUnaddressable(payload: Partial<MessageMetadata> | undefined) {
+  return (
+    payload !== undefined &&
+    isMessageMetadata(payload) &&
+    Number.isSafeInteger(payload.chat_id) &&
+    payload.message_id === 0
+  );
+}
+
 function withEmbedding(
   document: ArchiveMessage,
   vector?: unknown,
@@ -168,8 +179,13 @@ async function importQdrant(run: string): Promise<number> {
       }),
       signal: AbortSignal.timeout(30_000),
     });
-    const batch = result.points.map((point) => {
+    const sources = result.points.map((point) => ({
+      id: `source:qdrant:${String(point.id)}`,
+      document: { record_type: "qdrant_source", import_run: run, point },
+    }));
+    const batch = result.points.flatMap((point) => {
       const legacyId = String(point.id);
+      if (isUnaddressable(point.payload)) return [];
       const message = checkedMessage(point.payload, `Qdrant point ${legacyId}`);
       const id = archiveMessageId(message.chat_id, message.message_id);
       const document: ImportMessage = {
@@ -183,7 +199,7 @@ async function importQdrant(run: string): Promise<number> {
         edit_date: message.edited_at ?? 0,
         observed_at: 0,
       };
-      return { id, document, legacyId, point };
+      return [{ id, document, legacyId }];
     });
     const copies = await getDocuments<ImportMessage>([
       ...new Set(batch.map(({ id }) => id)),
@@ -196,14 +212,11 @@ async function importQdrant(run: string): Promise<number> {
         changes.set(id, document);
     }
     const writes: Write[] = [
-      ...batch.map(({ legacyId, point }) => ({
-        id: `source:qdrant:${legacyId}`,
-        document: { record_type: "qdrant_source", import_run: run, point },
-      })),
+      ...sources,
       ...[...changes].map(([id, document]) => ({ id, document })),
     ];
     if (writes.length > 0) await writeAndVerify(writes);
-    scanned += batch.length;
+    scanned += result.points.length;
     const next = result.next_page_offset ?? undefined;
     if (next !== undefined && next === offset)
       throw new Error("Qdrant scroll did not advance.");

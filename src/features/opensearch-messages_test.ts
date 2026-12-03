@@ -42,6 +42,7 @@ test.skipIf(!testUrl)(
       { id: "original-delete", payload: legacy(13, "Deleted лейло"), vector },
       { id: "other-chat", payload: legacy(11, "лейло", -42), vector },
       { id: "other-topic", payload: legacy(14, "лейло", chatId, 5), vector },
+      { id: "guest-command", payload: legacy(0, "/usage@bot"), vector },
       ...Array.from({ length: 510 }, (_, offset) => ({
         id: `legacy-${offset}`,
         payload: legacy(100 + offset, "Indexed legacy message"),
@@ -120,7 +121,7 @@ test.skipIf(!testUrl)(
         false,
       );
       deepStrictEqual(await migrateMessageArchive(Bun.env.SQLITE_PATH, false), {
-        qdrant: 515,
+        qdrant: 516,
         sqlite: 3,
         messages: 516,
       });
@@ -129,6 +130,14 @@ test.skipIf(!testUrl)(
         archivePath("/_doc/source:qdrant:original"),
       );
       deepStrictEqual(copied._source.point, points[0]);
+      const guest = await archiveRequest<{ _source: { point: unknown } }>(
+        archivePath("/_doc/source:qdrant:guest-command"),
+      );
+      deepStrictEqual(guest._source.point, points[5]);
+      deepStrictEqual(
+        await readMessagesByIds([0], { database: db, chatId }),
+        [],
+      );
 
       // Points without a compatible vector are re-embedded in batches.
       const batchSizes: number[] = [];
