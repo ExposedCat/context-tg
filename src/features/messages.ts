@@ -989,12 +989,24 @@ async function embedMessageForHistory(
           image_url: { url },
         })),
       ];
-      const vectors = await requestCloudflareEmbeddings(
-        { messages: [[{ role: "user", content }]] },
-        undefined,
-        MESSAGE_INDEX_TIMEOUT_MS,
-      );
-      return vectors[0];
+      try {
+        const vectors = await requestCloudflareEmbeddings(
+          { messages: [[{ role: "user", content }]] },
+          undefined,
+          MESSAGE_INDEX_TIMEOUT_MS,
+        );
+        return vectors[0];
+      } catch (error) {
+        if (!isPermanentImageDownloadError(error)) throw error;
+        logDebug(
+          "Cloudflare rejected image for embedding; falling back to text",
+          {
+            chatId: payload.chat_id,
+            messageId: payload.message_id,
+            error,
+          },
+        );
+      }
     }
 
     const text = getHistoryEmbeddingText(payload);

@@ -292,24 +292,85 @@ function formatMessagesJson(
   return JSON.stringify(messages.map(formatMessageData), null, 2);
 }
 
-function formatSearchWindowsJson(
-  windows: readonly MessageSearchWindow[],
-): string {
-  return JSON.stringify(
-    windows.map((window) => ({
-      anchor_ids: window.anchor_ids,
-      score: window.score,
-      queries: window.queries,
-      matched_by: window.matched_by,
-      messages: window.messages.map((message) => ({
-        ...formatMessageData(message),
-        is_anchor: message.is_anchor,
-        ...(message.is_reply_context ? { is_reply_context: true } : {}),
-      })),
-    })),
-    null,
-    2,
+const SEARCH_WINDOWS_MAX_BYTES = 15_000;
+const ANCHOR_TEXT_MAX_CHARS = 800;
+const NEIGHBOR_TEXT_MAX_CHARS = 240;
+const utf8Encoder = new TextEncoder();
+
+function truncateSearchText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const refs = text.match(
+    /!\[[^\]]*\]\(tg:\/\/(?:photo|document)\?id=[A-Za-z0-9_-]{1,64}\)/g,
   );
+  const head = `${text.slice(0, maxChars - 1).trimEnd()}…`;
+  if (!refs) return head;
+  const missing = refs.filter((ref) => !head.includes(ref));
+  return missing.length > 0 ? `${missing.join(" ")} ${head}` : head;
+}
+
+function formatSearchWindowMessage(
+  message: MessageSearchWindow["messages"][number],
+): Record<string, unknown> {
+  const data = formatMessageData(message);
+  const text = String(data.text ?? "");
+  data.text = truncateSearchText(
+    text,
+    message.is_anchor ? ANCHOR_TEXT_MAX_CHARS : NEIGHBOR_TEXT_MAX_CHARS,
+  );
+  if (data.type === "text") delete data.type;
+  if (data.sender_is_bot === false) delete data.sender_is_bot;
+  if (Array.isArray(data.media)) {
+    const remaining = data.media.filter(
+      (item) =>
+        !(
+          typeof item === "object" &&
+          item !== null &&
+          "reference" in item &&
+          typeof item.reference === "string" &&
+          String(data.text).includes(item.reference)
+        ),
+    );
+    if (remaining.length === 0) delete data.media;
+    else data.media = remaining;
+  }
+  if (message.is_anchor) data.is_anchor = true;
+  if (message.is_reply_context) data.is_reply_context = true;
+  return data;
+}
+
+export function formatSearchWindowsJson(
+  windows: readonly MessageSearchWindow[],
+  maxBytes = SEARCH_WINDOWS_MAX_BYTES,
+): string {
+  const formatted = windows.map((window) => ({
+    anchor_ids: window.anchor_ids,
+    score: Number(window.score.toFixed(4)),
+    queries: window.queries,
+    matched_by: window.matched_by,
+    messages: window.messages.map(formatSearchWindowMessage),
+  }));
+
+  let json = JSON.stringify(formatted);
+  if (utf8Encoder.encode(json).length <= maxBytes) return json;
+
+  // Trim non-anchor neighbors from lowest-ranked windows first so every anchor fits.
+  for (let i = formatted.length - 1; i >= 0; i--) {
+    formatted[i].messages = formatted[i].messages.filter(
+      (message) => message.is_anchor === true,
+    );
+    json = JSON.stringify(formatted);
+    if (utf8Encoder.encode(json).length <= maxBytes) return json;
+  }
+
+  for (const window of formatted) {
+    for (const message of window.messages) {
+      message.text = truncateSearchText(
+        String(message.text ?? ""),
+        NEIGHBOR_TEXT_MAX_CHARS,
+      );
+    }
+  }
+  return JSON.stringify(formatted);
 }
 
 export function formatMessageContextJson(

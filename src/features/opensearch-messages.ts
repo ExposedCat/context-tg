@@ -298,18 +298,20 @@ export function extractArchiveMediaTypes(
   }
   addMappedMediaType(types, message.type);
   const text = message.text ?? "";
-  if (/(?:tg:\/\/photo\?id=|\[photo attachment\])/i.test(text))
-    types.add("image");
+  if (/tg:\/\/photo\?id=/i.test(text)) types.add("image");
   if (/tg:\/\/document\?id=/i.test(text)) {
     types.add("image");
     types.add("document");
   }
-  if (/\[video(?: note)?(?:\s+[^\]]+)?\]/i.test(text)) types.add("video");
-  if (/\[voice(?:\s+[^\]]+)?\]/i.test(text)) types.add("voice");
-  if (/\[audio(?:\s+[^\]]+)?\]/i.test(text)) types.add("audio");
-  if (/\[sticker(?:\s+[^\]]+)?\]/i.test(text)) types.add("sticker");
-  if (/\[animation(?:\s+[^\]]+)?\]/i.test(text)) types.add("animation");
-  if (/\[document(?:\s+[^\]]+)?\]/i.test(text)) types.add("document");
+  if (message.type === undefined) {
+    if (/\[photo attachment\]/i.test(text)) types.add("image");
+    if (/\[video(?: note)?(?:\s+[^\]]+)?\]/i.test(text)) types.add("video");
+    if (/\[voice(?:\s+[^\]]+)?\]/i.test(text)) types.add("voice");
+    if (/\[audio(?:\s+[^\]]+)?\]/i.test(text)) types.add("audio");
+    if (/\[sticker(?:\s+[^\]]+)?\]/i.test(text)) types.add("sticker");
+    if (/\[animation(?:\s+[^\]]+)?\]/i.test(text)) types.add("animation");
+    if (/\[document(?:\s+[^\]]+)?\]/i.test(text)) types.add("document");
+  }
   return [...types];
 }
 

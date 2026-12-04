@@ -1308,3 +1308,100 @@ test("forum General topic history excludes other topics unless the whole chat is
     globalThis.fetch = originalFetch;
   }
 });
+
+test("formatSearchWindowsJson stays under the tool byte budget and retains all anchors", async () => {
+  const { formatSearchWindowsJson } = await import("./llm-tools/chat.ts");
+  const { limitToolOutput } = await import("./llm-budget.ts");
+  const giantNeighbor = "Длинный соседний пост ".repeat(200);
+  const windows = Array.from({ length: 16 }, (_, index) => {
+    const id = 1000 + index * 10;
+    const base = {
+      chat_id: -1001,
+      sender_id: 42,
+      sender_name: "Artem (@ExposedCat)",
+      date: "2026-12-04T10:00:00.000Z",
+      date_timestamp: 1796378400 + index,
+    };
+    return {
+      anchor_ids: [id],
+      score: 0.1 - index * 0.002,
+      queries: ["скриншот World of Tanks танк"],
+      matched_by: ["semantic" as const],
+      messages: [
+        {
+          ...base,
+          message_id: id - 1,
+          text: giantNeighbor,
+          type: "text",
+          is_anchor: false,
+          is_reply_context: false,
+        },
+        {
+          ...base,
+          message_id: id,
+          text: `![](tg://photo?id=image_${index}) скрин ${index}`,
+          media: [
+            {
+              type: "photo",
+              reference: `![](tg://photo?id=image_${index})`,
+              width: 1280,
+              height: 720,
+              size: 90000,
+            },
+          ],
+          is_anchor: true,
+          is_reply_context: false,
+        },
+        {
+          ...base,
+          message_id: id + 1,
+          text: giantNeighbor,
+          type: "text",
+          is_anchor: false,
+          is_reply_context: false,
+        },
+      ],
+    };
+  });
+
+  const output = formatSearchWindowsJson(windows);
+  strictEqual(limitToolOutput(output), output);
+  const parsed = JSON.parse(output) as Array<{
+    anchor_ids: number[];
+    messages: Array<{ id: number; text: string; media?: unknown }>;
+  }>;
+  strictEqual(parsed.length, 16);
+  for (let i = 0; i < 16; i++) {
+    deepStrictEqual(parsed[i].anchor_ids, [1000 + i * 10]);
+    const anchor = parsed[i].messages.find((m) => m.id === 1000 + i * 10);
+    ok(anchor?.text.includes(`tg://photo?id=image_${i}`));
+    strictEqual(anchor?.media, undefined);
+  }
+});
+
+test("extractArchiveMediaTypes ignores legacy bracket markers inside typed text messages", async () => {
+  const { extractArchiveMediaTypes } = await import("./opensearch-messages.ts");
+  const base = {
+    chat_id: -1001,
+    message_id: 1,
+    sender_id: 1,
+    sender_name: "Bot",
+    date: "2026-12-04T10:00:00.000Z",
+    date_timestamp: 1796378400,
+  };
+  deepStrictEqual(
+    extractArchiveMediaTypes({
+      ...base,
+      type: "text",
+      text: "Поиск вернул только [photo attachment] без доступа к картинке.",
+    }),
+    [],
+  );
+  deepStrictEqual(
+    extractArchiveMediaTypes({
+      ...base,
+      text: "[photo attachment]\nстарое фото без type",
+    }),
+    ["image"],
+  );
+});

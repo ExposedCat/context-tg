@@ -30,8 +30,8 @@ type PendingSearchWindow = {
 
 const DEFAULT_ANCHOR_LIMIT = 10;
 const MAX_ANCHOR_LIMIT = 20;
-const CONTEXT_MESSAGES_BEFORE = 3;
-const CONTEXT_MESSAGES_AFTER = 3;
+const CONTEXT_MESSAGES_BEFORE = 1;
+const CONTEXT_MESSAGES_AFTER = 1;
 
 function copyMessageMetadata(message: MessageMetadata): MessageMetadata {
   return {
