@@ -28,8 +28,8 @@ type PendingSearchWindow = {
   localMessageIds: Set<number>;
 };
 
-const DEFAULT_ANCHOR_LIMIT = 6;
-const MAX_ANCHOR_LIMIT = 6;
+const DEFAULT_ANCHOR_LIMIT = 10;
+const MAX_ANCHOR_LIMIT = 20;
 const CONTEXT_MESSAGES_BEFORE = 3;
 const CONTEXT_MESSAGES_AFTER = 3;
 

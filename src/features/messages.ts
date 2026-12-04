@@ -21,6 +21,7 @@ import {
   updateRememberedMessage,
 } from "./message-journal.ts";
 import {
+  type ArchiveMediaType,
   attachMessageVector,
   embedImportedMessages,
   publishMessageRevision,
@@ -200,6 +201,7 @@ type RememberedMedia = {
 };
 
 export type MessageSearchMatch = "semantic" | "lexical" | "phrase";
+export type MessageMediaTypeFilter = "none" | ArchiveMediaType;
 
 export type MessageSearchOptions = {
   queries: string[];
@@ -209,6 +211,7 @@ export type MessageSearchOptions = {
   chatId?: number;
   threadId?: MessageThreadScope;
   senderId?: number;
+  mediaType?: MessageMediaTypeFilter;
   limit?: number;
 };
 
@@ -270,7 +273,8 @@ const MESSAGE_INDEX_TIMEOUT_MS = 15_000;
 const MESSAGE_INDEX_RETRY_MS = 30_000;
 const MESSAGE_INDEX_RETRY_BATCH_SIZE = 16;
 // Imported messages are embedded in batches until none are due.
-const IMPORTED_EMBEDDING_BATCH_SIZE = 400;
+const IMPORTED_EMBEDDING_BATCH_SIZE = 40;
+const MULTIMODAL_EMBEDDING_CONCURRENCY = 3;
 const TEXT_EMBEDDING_REQUEST_SIZE = 100;
 const MAX_EMBEDDED_IMAGES_PER_MESSAGE = 10;
 const EMBEDDABLE_IMAGE_MIME_TYPES = new Set([
@@ -705,13 +709,19 @@ function isCloudflareCapacityError(error: unknown): boolean {
 async function requestCloudflareEmbeddings(
   request: CloudflareEmbeddingRequest,
   signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<number[][]> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await withCloudflareSlot(
-        () => requestCloudflareEmbeddingsOnce(request, signal),
-        signal,
-      );
+      return await withCloudflareSlot(() => {
+        const attemptSignal =
+          timeoutMs !== undefined
+            ? signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+              : AbortSignal.timeout(timeoutMs)
+            : signal;
+        return requestCloudflareEmbeddingsOnce(request, attemptSignal);
+      }, signal);
     } catch (error) {
       const wait = CLOUDFLARE_RETRY_DELAYS_MS[attempt];
       if (
@@ -821,9 +831,16 @@ function getEmbeddableImageMimeType(
     const mimeType = (
       media.mime_type ?? getImageMimeTypeFromFilename(media.name)
     )?.toLocaleLowerCase();
-    return mimeType && EMBEDDABLE_IMAGE_MIME_TYPES.has(mimeType)
-      ? mimeType
-      : undefined;
+    if (mimeType && EMBEDDABLE_IMAGE_MIME_TYPES.has(mimeType)) {
+      return mimeType;
+    }
+    if (
+      media.reference?.includes("tg://document?id=") ||
+      media.reference?.includes("tg://photo?id=")
+    ) {
+      return "image/png";
+    }
+    return undefined;
   }
 
   return undefined;
@@ -948,12 +965,11 @@ async function embedMessageForHistory(
   payload: MessageMetadata,
   api?: Api,
 ): Promise<number[] | undefined> {
-  const signal = AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS);
   try {
     const imageDataUrls = await downloadMessageImagesForEmbedding(
       payload.media,
       api,
-      signal,
+      AbortSignal.timeout(MESSAGE_INDEX_TIMEOUT_MS),
     );
 
     if (imageDataUrls.length > 0) {
@@ -974,7 +990,8 @@ async function embedMessageForHistory(
       ];
       const vectors = await requestCloudflareEmbeddings(
         { messages: [[{ role: "user", content }]] },
-        signal,
+        undefined,
+        MESSAGE_INDEX_TIMEOUT_MS,
       );
       return vectors[0];
     }
@@ -983,7 +1000,8 @@ async function embedMessageForHistory(
     if (!text) return undefined;
     const vectors = await requestCloudflareEmbeddings(
       { input: [text] },
-      signal,
+      undefined,
+      MESSAGE_INDEX_TIMEOUT_MS,
     );
     return vectors[0];
   } catch (error) {
@@ -1053,12 +1071,23 @@ async function embedMessagesForHistory(
       }
     }
   };
-  await Promise.all([
-    embedTextChunks(),
-    ...multimodal.map(async (index) => {
+  let nextMultimodal = 0;
+  const embedMultimodalWorker = async () => {
+    for (;;) {
+      const position = nextMultimodal++;
+      const index = multimodal[position];
+      if (index === undefined) return;
       const payload = payloads[index];
       if (payload) vectors[index] = await embedMessageForHistory(payload, api);
-    }),
+    }
+  };
+  const workerCount = Math.min(
+    MULTIMODAL_EMBEDDING_CONCURRENCY,
+    multimodal.length,
+  );
+  await Promise.all([
+    embedTextChunks(),
+    ...Array.from({ length: workerCount }, () => embedMultimodalWorker()),
   ]);
   return vectors;
 }
@@ -1646,12 +1675,13 @@ export async function search(
     return [];
   }
   const limit = options.limit ?? DEFAULT_SEARCH_LIMIT;
-  const branchLimit = Math.max(DEFAULT_SEARCH_LIMIT, limit);
+  const branchLimit = Math.max(DEFAULT_SEARCH_LIMIT, limit * 2);
   const lists = await Promise.all([
     ...vectors.map(
       async (vector, index): Promise<RankedMessageList> => ({
         query: queries[index],
         matchType: "semantic",
+        weight: 1.5,
         points: await searchSemanticList(vector, options, branchLimit),
       }),
     ),
@@ -1659,6 +1689,7 @@ export async function search(
       async (query): Promise<RankedMessageList> => ({
         query,
         matchType: "lexical",
+        weight: 1,
         points: await searchLexicalList(query, "lexical", options, branchLimit),
       }),
     ),
@@ -1666,7 +1697,7 @@ export async function search(
       async (query): Promise<RankedMessageList> => ({
         query,
         matchType: "phrase",
-        weight: 2,
+        weight: 2.5,
         points: await searchLexicalList(query, "phrase", options, branchLimit),
       }),
     ),

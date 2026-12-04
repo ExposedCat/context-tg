@@ -5,13 +5,28 @@ import type {
   RememberedMessagePage,
 } from "./message-journal.ts";
 import type {
+  MessageMediaTypeFilter,
   MessageMetadata,
   MessageSearchOptions,
   MessageThreadScope,
 } from "./messages.ts";
+import { getImageMimeTypeFromFilename } from "./telegram-message-content.ts";
 
 export const MESSAGE_VECTOR_DIMENSIONS = 768;
 export const ARCHIVE_MIGRATION_ID = "archive:verified-v1";
+export const ARCHIVE_MEDIA_TYPES = [
+  "image",
+  "video",
+  "voice",
+  "audio",
+  "document",
+  "sticker",
+  "animation",
+] as const;
+export type ArchiveMediaType = (typeof ARCHIVE_MEDIA_TYPES)[number];
+
+const KNN_MIN_CANDIDATES = 500;
+const IMAGE_MIME_PREFIX = "image/";
 
 type SearchClause = Record<string, unknown>;
 type Hit<T> = { _id: string; _source: T };
@@ -27,6 +42,7 @@ export type ArchiveMessage = {
   deleted: boolean;
   message?: MessageMetadata;
   literal?: string;
+  media_types?: ArchiveMediaType[];
   vector?: number[];
   revision?: string;
   edit_date?: number;
@@ -143,12 +159,32 @@ const keyword = { type: "keyword" };
 
 export function messageArchiveMapping() {
   return {
-    // Raw source copies keep large legacy vectors, so favor compact storage.
     settings: {
       "index.knn": true,
       "index.codec": "best_compression",
       // A single node cannot host replicas.
       "index.number_of_replicas": 0,
+      analysis: {
+        filter: {
+          russian_stop: { type: "stop", stopwords: "_russian_" },
+          english_stop: { type: "stop", stopwords: "_english_" },
+          russian_stemmer: { type: "stemmer", language: "russian" },
+          english_stemmer: { type: "stemmer", language: "english" },
+        },
+        analyzer: {
+          ru_en: {
+            type: "custom",
+            tokenizer: "standard",
+            filter: [
+              "lowercase",
+              "russian_stop",
+              "english_stop",
+              "russian_stemmer",
+              "english_stemmer",
+            ],
+          },
+        },
+      },
     },
     mappings: {
       dynamic: false,
@@ -160,14 +196,25 @@ export function messageArchiveMapping() {
         deleted: { type: "boolean" },
         embedding_due_at: long,
         literal: { type: "wildcard" },
+        media_types: keyword,
         vector: {
           type: "knn_vector",
           dimension: MESSAGE_VECTOR_DIMENSIONS,
-          method: { name: "hnsw", engine: "lucene", space_type: "cosinesimil" },
+          method: {
+            name: "hnsw",
+            engine: "lucene",
+            space_type: "cosinesimil",
+            parameters: { m: 32, ef_construction: 256 },
+          },
         },
         message: {
           properties: {
-            text: { type: "text" },
+            text: {
+              type: "text",
+              fields: {
+                search: { type: "text", analyzer: "ru_en" },
+              },
+            },
             date_timestamp: long,
             sender_id: long,
             sender_name: { type: "text" },
@@ -196,17 +243,90 @@ function normalizedText(text: string): string {
   return text.normalize("NFKC").toLowerCase();
 }
 
+function addMappedMediaType(
+  types: Set<ArchiveMediaType>,
+  rawType: string | undefined,
+): void {
+  switch (rawType) {
+    case "photo":
+    case "live_photo":
+    case "image":
+      types.add("image");
+      break;
+    case "video":
+    case "video_note":
+      types.add("video");
+      break;
+    case "voice":
+      types.add("voice");
+      break;
+    case "audio":
+      types.add("audio");
+      break;
+    case "document":
+      types.add("document");
+      break;
+    case "sticker":
+      types.add("sticker");
+      break;
+    case "animation":
+      types.add("animation");
+      break;
+  }
+}
+
+export function extractArchiveMediaTypes(
+  message: MessageMetadata,
+): ArchiveMediaType[] {
+  const types = new Set<ArchiveMediaType>();
+  for (const item of message.media ?? []) {
+    addMappedMediaType(types, item.type);
+    if (item.type === "document") {
+      const mime = (
+        item.mime_type ?? getImageMimeTypeFromFilename(item.name)
+      )?.toLocaleLowerCase();
+      if (
+        mime?.startsWith(IMAGE_MIME_PREFIX) ||
+        item.reference?.includes("tg://document?id=") ||
+        item.reference?.includes("tg://photo?id=")
+      ) {
+        types.add("image");
+      }
+    }
+  }
+  addMappedMediaType(types, message.type);
+  const text = message.text ?? "";
+  if (/(?:tg:\/\/photo\?id=|\[photo attachment\])/i.test(text))
+    types.add("image");
+  if (/tg:\/\/document\?id=/i.test(text)) {
+    types.add("image");
+    types.add("document");
+  }
+  if (/\[video(?: note)?(?:\s+[^\]]+)?\]/i.test(text)) types.add("video");
+  if (/\[voice(?:\s+[^\]]+)?\]/i.test(text)) types.add("voice");
+  if (/\[audio(?:\s+[^\]]+)?\]/i.test(text)) types.add("audio");
+  if (/\[sticker(?:\s+[^\]]+)?\]/i.test(text)) types.add("sticker");
+  if (/\[animation(?:\s+[^\]]+)?\]/i.test(text)) types.add("animation");
+  if (/\[document(?:\s+[^\]]+)?\]/i.test(text)) types.add("document");
+  return [...types];
+}
+
 export function archiveMessage(
   chatId: number,
   messageId: number,
   message: MessageMetadata | null,
 ): ArchiveMessage {
+  const mediaTypes = message ? extractArchiveMediaTypes(message) : [];
   return {
     record_type: "message",
     chat_id: chatId,
     message_id: messageId,
     deleted: message === null,
-    ...(message && { message, literal: normalizedText(message.text) }),
+    ...(message && {
+      message,
+      literal: normalizedText(message.text),
+      ...(mediaTypes.length > 0 && { media_types: mediaTypes }),
+    }),
   };
 }
 
@@ -378,15 +498,26 @@ function filterForScope(
   ];
 }
 
+function mediaTypeFilter(
+  mediaType: MessageMediaTypeFilter | undefined,
+): SearchClause | undefined {
+  if (mediaType === undefined) return undefined;
+  if (mediaType === "none")
+    return { bool: { must_not: [{ exists: { field: "media_types" } }] } };
+  return term("media_types", mediaType);
+}
+
 function filtersForSearch(
   options: Pick<
     MessageSearchOptions,
-    "chatId" | "threadId" | "senderId" | "from" | "to"
+    "chatId" | "threadId" | "senderId" | "from" | "to" | "mediaType"
   >,
 ): SearchClause[] {
   const filters = filterForScope(options.chatId, options.threadId);
   if (options.senderId !== undefined)
     filters.push(term("message.sender_id", options.senderId));
+  const mediaFilter = mediaTypeFilter(options.mediaType);
+  if (mediaFilter) filters.push(mediaFilter);
   if (options.from || options.to)
     filters.push({
       range: {
@@ -467,7 +598,13 @@ export async function rankArchiveMessages(
   let sort: SearchClause[] | undefined;
   if ("vector" in match) {
     query = {
-      knn: { vector: { vector: match.vector, k: limit, filter: scope } },
+      knn: {
+        vector: {
+          vector: match.vector,
+          k: Math.max(limit, KNN_MIN_CANDIDATES),
+          filter: scope,
+        },
+      },
     };
   } else if (match.literal) {
     filter.push(literalFilter(match.text));
@@ -475,7 +612,35 @@ export async function rankArchiveMessages(
     sort = [{ "message.date_timestamp": "desc" }, { message_id: "desc" }];
   } else {
     query = {
-      bool: { filter, must: [{ match: { "message.text": match.text } }] },
+      bool: {
+        filter,
+        must: [
+          {
+            bool: {
+              should: [
+                {
+                  match: {
+                    "message.text.search": {
+                      query: match.text,
+                      minimum_should_match: "2<70%",
+                    },
+                  },
+                },
+                {
+                  match: {
+                    "message.text": {
+                      query: match.text,
+                      minimum_should_match: "2<75%",
+                      boost: 0.4,
+                    },
+                  },
+                },
+              ],
+              minimum_should_match: 1,
+            },
+          },
+        ],
+      },
     };
   }
   const result = await archiveSearch(query, limit, sort);

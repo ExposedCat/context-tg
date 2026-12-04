@@ -9,12 +9,14 @@ import {
   searchMessageWindows,
 } from "../message-search.ts";
 import {
+  type MessageMediaTypeFilter,
   type MessageMetadata,
   type MessageSearchResult,
   type MessageThreadScope,
   retryInaudibleVoiceMessages,
   waitForMessageIndexes,
 } from "../messages.ts";
+import { ARCHIVE_MEDIA_TYPES } from "../opensearch-messages.ts";
 import { toVoiceTranscriptionCharge } from "../voice-transcription.ts";
 import type { FunctionToolRunner, LlmToolContext } from "./types.ts";
 import {
@@ -65,18 +67,23 @@ const chatTarget = {
     "Default to topic_thread for the current topic in a group or threaded private chat. Use group when the request calls for the entire chat, including all topics.",
 } as const;
 
+const SEARCH_CHAT_MEDIA_TYPES = ["none", ...ARCHIVE_MEDIA_TYPES] as const;
+const SEARCH_CHAT_MEDIA_TYPE_SET = new Set<string>(SEARCH_CHAT_MEDIA_TYPES);
+const DEFAULT_SEARCH_CHAT_LIMIT = 10;
+const MAX_SEARCH_CHAT_LIMIT = 20;
+
 export const searchChatToolDefinition = {
   type: "function",
   name: "search_chat",
   description:
-    "Find remembered Telegram messages, including the bot's replies, by meaning and wording. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass the exact ID to read_image to inspect one. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
+    "Find remembered Telegram messages, including the bot's replies, by hybrid semantic (EmbeddingGemma 2) and bilingual lexical search. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass the exact ID to read_image to inspect one. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
   parameters: {
     type: "object",
     properties: {
       queries: {
         type: "array",
         description:
-          "One or more concise natural-language queries for hybrid semantic and lexical search. Include a sender name in the query when searching by name.",
+          "One or more short, focused queries (2-8 words each) for hybrid semantic and lexical search. Do not add embedding task prefixes (applied automatically). Put one topic or visual scene per query and split distinct angles into separate queries instead of one long sentence. Omit the sender's name when sender_id is set; include it only when searching by name without sender_id. For images/screenshots, describe visible content and pair with media_type='image'.",
         items: {
           type: "string",
         },
@@ -104,6 +111,19 @@ export const searchChatToolDefinition = {
         type: "number",
         description:
           "Optional Telegram sender id. Only use when the user explicitly gives or requires a sender id filter.",
+      },
+      media_type: {
+        type: "string",
+        enum: SEARCH_CHAT_MEDIA_TYPES,
+        description:
+          "Optional media filter. Omit to search all messages. Use 'none' for text-only messages without media, 'image' for photos and image documents, or another type for specific attachments.",
+      },
+      limit: {
+        type: "number",
+        description:
+          "Optional maximum number of matching conversation windows to return (1 to 20, default 10).",
+        minimum: 1,
+        maximum: MAX_SEARCH_CHAT_LIMIT,
       },
     },
     required: ["queries", "target"],
@@ -314,6 +334,18 @@ export function formatMessageContextJson(
   );
 }
 
+function parseMediaType(value: unknown): MessageMediaTypeFilter | undefined {
+  return typeof value === "string" && SEARCH_CHAT_MEDIA_TYPE_SET.has(value)
+    ? (value as MessageMediaTypeFilter)
+    : undefined;
+}
+
+function parseSearchLimit(value: unknown): number {
+  const limit = getFiniteNumber(value);
+  if (limit === undefined) return DEFAULT_SEARCH_CHAT_LIMIT;
+  return Math.max(1, Math.min(MAX_SEARCH_CHAT_LIMIT, Math.floor(limit)));
+}
+
 export const executeSearchChat: FunctionToolRunner = async (
   args,
   context,
@@ -342,7 +374,8 @@ export const executeSearchChat: FunctionToolRunner = async (
       chatId: context.chatId,
       threadId: getTargetThreadId(args?.target, context),
       senderId: getFiniteNumber(args?.sender_id),
-      limit: 6,
+      mediaType: parseMediaType(args?.media_type),
+      limit: parseSearchLimit(args?.limit),
     },
     options?.database,
   );

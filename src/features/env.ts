@@ -81,7 +81,7 @@ export const APP_ENV = {
   OPENSEARCH_URL: getOptionalEnv("OPENSEARCH_URL"),
   OPENSEARCH_AUTHORIZATION: getOptionalEnv("OPENSEARCH_AUTHORIZATION"),
   OPENSEARCH_MESSAGES_INDEX:
-    getOptionalEnv("OPENSEARCH_MESSAGES_INDEX") ?? "context-messages-v1",
+    getOptionalEnv("OPENSEARCH_MESSAGES_INDEX") ?? "context-messages-v2",
   OPENSEARCH_STORE_PREFIX:
     getOptionalEnv("OPENSEARCH_STORE_PREFIX") ?? "context-store",
 } as const;
