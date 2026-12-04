@@ -43,6 +43,7 @@ export type ArchiveMessage = {
   message?: MessageMetadata;
   literal?: string;
   media_types?: ArchiveMediaType[];
+  legacy_photo_recovery_status?: "unavailable";
   vector?: number[];
   revision?: string;
   edit_date?: number;
@@ -197,6 +198,7 @@ export function messageArchiveMapping() {
         embedding_due_at: long,
         literal: { type: "wildcard" },
         media_types: keyword,
+        legacy_photo_recovery_status: keyword,
         vector: {
           type: "knn_vector",
           dimension: MESSAGE_VECTOR_DIMENSIONS,

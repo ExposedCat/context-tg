@@ -11,6 +11,7 @@ import {
   saveImageFileId,
   stripRichMessageImages,
 } from "./images.ts";
+import { startLegacyPhotoRecovery } from "./legacy-photo-recovery.ts";
 import { getChatVoiceTranscriptionEnabled } from "./llm-models.ts";
 import { startsWithCommandPrefix } from "./message-filter.ts";
 import {
@@ -1818,7 +1819,10 @@ export function startMessageIndexDispatcher(
   };
   void retryPending();
   setInterval(() => void retryPending(), MESSAGE_INDEX_RETRY_MS).unref();
-  if (APP_ENV.OPENSEARCH_URL) startImportedEmbeddingDispatcher(api);
+  if (APP_ENV.OPENSEARCH_URL) {
+    startImportedEmbeddingDispatcher(api);
+    startLegacyPhotoRecovery(database, api);
+  }
 }
 
 function startImportedEmbeddingDispatcher(api?: Api): void {
