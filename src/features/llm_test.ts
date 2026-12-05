@@ -408,10 +408,12 @@ test("tool exhaustion produces a final answer with tools disabled instead of a u
       await step(`batch size ${batchSize}`, async () => {
         let requests = 0;
         let executions = 0;
+        let initialTools: unknown;
         globalThis.fetch = (async (_url, init) => {
           const body = JSON.parse(String(init?.body));
           requests++;
-          if (!body.tools) {
+          if (body.tool_choice === "none") {
+            deepStrictEqual(body.tools, initialTools);
             strictEqual(body.input[0].role, "developer");
             ok(!body.input[0].content.includes("Tool limit reached, wrap up"));
             ok(body.instructions.includes("Tool limit reached, wrap up"));
@@ -423,6 +425,8 @@ test("tool exhaustion produces a final answer with tools disabled instead of a u
             strictEqual(denied.length, batchSize === 13 ? 1 : 0);
             return Response.json(budgetTestAnswer(`resp_wrap_${batchSize}`));
           }
+          initialTools ??= body.tools;
+          strictEqual(body.tool_choice, "auto");
           strictEqual(body.instructions, undefined);
           return Response.json(
             createApiResponse(

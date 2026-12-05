@@ -754,7 +754,8 @@ test("native credit exhaustion preserves received text and queued steering in on
         delta: partial,
       });
     else {
-      strictEqual(packet.tools, undefined);
+      ok(Array.isArray(packet.tools));
+      strictEqual(packet.tool_choice, "none");
       ok(
         String(packet.instructions).includes(
           "daily credit limit has been reached",

@@ -70,7 +70,7 @@ test("exhaustion flushes live usage, preserves progress and requests one final a
           }),
           { headers: { "content-type": "text/event-stream" } },
         );
-      strictEqual(body.tools, undefined);
+      strictEqual(body.tool_choice, "none");
       ok(body.instructions.includes("daily credit limit has been reached"));
       ok(
         body.input.some(
@@ -166,7 +166,7 @@ test("two active streams publish batches and both finish once a parallel task dr
     const body = JSON.parse(String(init?.body));
     if (body.instructions?.includes("daily credit limit has been reached")) {
       finals++;
-      strictEqual(body.tools, undefined);
+      strictEqual(body.tool_choice, "none");
       return sse([
         created,
         {
@@ -271,7 +271,7 @@ test("credit exhaustion during a tool batch disables further tools, including a 
           ]),
         },
       ]);
-    strictEqual(body.tools, undefined);
+    strictEqual(body.tool_choice, "none");
     ok(body.instructions.includes("daily credit limit has been reached"));
     // Even a provider ignoring tools-disabled must not start another loop.
     return sse([
@@ -425,7 +425,7 @@ test("non-streaming output can overlap the quota and still gets one final turn",
     strictEqual(body.stream, undefined);
     strictEqual(body.max_output_tokens, undefined);
     if (++requests === 2) {
-      strictEqual(body.tools, undefined);
+      strictEqual(body.tool_choice, "none");
       ok(body.instructions.includes("daily credit limit has been reached"));
     }
     return Response.json(response(`resp_nonstream_${requests}`));

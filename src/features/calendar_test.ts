@@ -932,10 +932,15 @@ test("Calendar tools survive model follow-ups, obey the shared tool budget and s
       ...options,
       toolBudget: new LlmToolBudget(1),
     });
-    strictEqual(
+    deepStrictEqual(
       requests.at(-1)?.tools,
-      undefined,
-      "exhausted wrap-up must omit all Calendar tools",
+      requests.at(-2)?.tools,
+      "exhausted wrap-up must preserve tool definitions for prompt caching",
+    );
+    strictEqual(
+      requests.at(-1)?.tool_choice,
+      "none",
+      "exhausted wrap-up must disable all Calendar tools via tool_choice",
     );
     const withoutUser = {
       ...options,

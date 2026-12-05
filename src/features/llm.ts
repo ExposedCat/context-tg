@@ -2198,6 +2198,7 @@ async function createLlmResponse(
   ) => Promise<void>,
   allowCompaction = true,
   transientInstructions?: string,
+  toolChoice: "auto" | "none" = "auto",
 ): Promise<ApiResponse> {
   throwIfAborted(signal);
   const toolDefinitions = getToolDefinitions(tools, financeMcp, calendarMcp);
@@ -2216,7 +2217,7 @@ async function createLlmResponse(
         ...input.map(normalizeItemForRequest),
       ],
       tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
-      tool_choice: toolDefinitions.length > 0 ? "auto" : undefined,
+      tool_choice: toolDefinitions.length > 0 ? toolChoice : undefined,
       store: false,
       context_management:
         !allowCompaction ||
@@ -2413,24 +2414,21 @@ async function createLlmResponseWithRetries(
           state.contextTokens = undefined;
         }
       }
+      const disableTools = creditWrapUp || state.toolBudget.exhausted;
       let response = await createLlmResponse(
         client,
         currentInput,
-        creditWrapUp || state.toolBudget.exhausted ? [] : tools,
+        tools,
         state.inputItems,
         model,
         instructions,
         settings,
         options.signal,
-        creditWrapUp || state.toolBudget.exhausted
-          ? undefined
-          : state.financeMcp,
+        state.financeMcp,
         options.onStreamEvent,
         options.textCredits,
         creditWrapUp,
-        creditWrapUp || state.toolBudget.exhausted
-          ? undefined
-          : state.calendarMcp,
+        state.calendarMcp,
         options.steering,
         async (previous, steeringInput) => {
           recordResponseDebug(previous, state, model, settings);
@@ -2454,6 +2452,7 @@ async function createLlmResponseWithRetries(
           : state.toolBudget.exhausted
             ? TOOL_LIMIT_WRAP_UP
             : undefined,
+        disableTools ? "none" : "auto",
       );
       const creditLimited = creditLimitedResponses.has(response);
       if (creditLimited) state.creditExhausted = true;
@@ -2494,20 +2493,22 @@ async function createLlmResponseWithRetries(
             const revision = await createLlmResponse(
               client,
               [...currentInput, ...revisionInput],
-              [],
+              tools,
               state.inputItems,
               model,
               instructions,
               settings,
               options.signal,
-              undefined,
+              state.financeMcp,
               undefined,
               options.textCredits,
               false,
-              undefined,
+              state.calendarMcp,
               undefined,
               undefined,
               false,
+              undefined,
+              "none",
             );
             recordResponseDebug(revision, state, model, settings);
             return revision;

@@ -235,7 +235,8 @@ test("Finance MCP opt-in discovers reports, binds user identity and persists too
     });
     strictEqual(wrapped.response, "Done.");
     ok(Array.isArray(requests.at(-2)?.tools));
-    strictEqual(requests.at(-1)?.tools, undefined);
+    deepStrictEqual(requests.at(-1)?.tools, requests.at(-2)?.tools);
+    strictEqual(requests.at(-1)?.tool_choice, "none");
     ok(
       String(requests.at(-1)?.instructions).includes(
         "Tool limit reached, wrap up",
