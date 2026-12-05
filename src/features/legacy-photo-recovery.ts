@@ -13,6 +13,7 @@ import {
   archiveMessageId,
   archivePath,
   archiveRequest,
+  messageHasCaptionText,
 } from "./opensearch-messages.ts";
 import {
   getImageMimeTypeFromFilename,
@@ -218,6 +219,7 @@ const attachRecoveredPhotoScript = `
   ctx._source.message.media = [params.media];
   ctx._source.literal = params.literal;
   ctx._source.media_types = params.media_types;
+  ctx._source.has_caption_text = params.has_caption_text;
   if (ctx._source.revision == null) {
     ctx._source.revision = params.fallback_revision;
   }
@@ -274,6 +276,10 @@ async function updateRecoveredPhotoDoc(
           literal: updatedText.normalize("NFKC").toLowerCase(),
           media: mediaEntry,
           media_types: [...mediaTypes],
+          has_caption_text: messageHasCaptionText({
+            ...existing.message,
+            text: updatedText,
+          }),
           fallback_revision: `recovered:${chatId}:${messageId}`,
           embedding_due_at: Date.now(),
         },

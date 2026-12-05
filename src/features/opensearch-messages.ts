@@ -1,5 +1,6 @@
 import { delay } from "../utils/async.ts";
 import { APP_ENV } from "./env.ts";
+import { stripRichMessageImages } from "./images.ts";
 import type {
   MessageJournalTable,
   RememberedMessagePage,
@@ -43,6 +44,7 @@ export type ArchiveMessage = {
   message?: MessageMetadata;
   literal?: string;
   media_types?: ArchiveMediaType[];
+  has_caption_text?: boolean;
   legacy_photo_recovery_status?: "unavailable";
   vector?: number[];
   revision?: string;
@@ -198,6 +200,7 @@ export function messageArchiveMapping() {
         embedding_due_at: long,
         literal: { type: "wildcard" },
         media_types: keyword,
+        has_caption_text: { type: "boolean" },
         legacy_photo_recovery_status: keyword,
         vector: {
           type: "knn_vector",
@@ -315,6 +318,14 @@ export function extractArchiveMediaTypes(
   return [...types];
 }
 
+export function messageHasCaptionText(message: MessageMetadata): boolean {
+  const cleaned = stripRichMessageImages(message.text ?? "")
+    .replace(/^Forwarded from "[^"\n]*"\s*/i, "")
+    .replace(/\[photo attachment\]/gi, "")
+    .trim();
+  return cleaned.length > 0;
+}
+
 export function archiveMessage(
   chatId: number,
   messageId: number,
@@ -329,6 +340,7 @@ export function archiveMessage(
     ...(message && {
       message,
       literal: normalizedText(message.text),
+      has_caption_text: messageHasCaptionText(message),
       ...(mediaTypes.length > 0 && { media_types: mediaTypes }),
     }),
   };
@@ -514,14 +526,26 @@ function mediaTypeFilter(
 function filtersForSearch(
   options: Pick<
     MessageSearchOptions,
-    "chatId" | "threadId" | "senderId" | "from" | "to" | "mediaType"
+    | "chatId"
+    | "threadId"
+    | "senderId"
+    | "from"
+    | "to"
+    | "mediaType"
+    | "excludeMessageId"
   >,
+  captionlessOnly = false,
 ): SearchClause[] {
   const filters = filterForScope(options.chatId, options.threadId);
   if (options.senderId !== undefined)
     filters.push(term("message.sender_id", options.senderId));
   const mediaFilter = mediaTypeFilter(options.mediaType);
   if (mediaFilter) filters.push(mediaFilter);
+  if (captionlessOnly) filters.push(term("has_caption_text", false));
+  if (options.excludeMessageId !== undefined)
+    filters.push({
+      bool: { must_not: [term("message_id", options.excludeMessageId)] },
+    });
   if (options.from || options.to)
     filters.push({
       range: {
@@ -594,9 +618,14 @@ export async function readArchiveMessagePage(
 export async function rankArchiveMessages(
   options: MessageSearchOptions,
   limit: number,
-  match: { vector: number[] } | { text: string; literal: boolean },
+  match:
+    | { vector: number[]; captionlessOnly?: boolean }
+    | { text: string; literal: boolean },
 ) {
-  const filter = filtersForSearch(options);
+  const filter = filtersForSearch(
+    options,
+    "vector" in match && match.captionlessOnly === true,
+  );
   const scope = { bool: { filter } };
   let query: SearchClause;
   let sort: SearchClause[] | undefined;

@@ -76,14 +76,14 @@ export const searchChatToolDefinition = {
   type: "function",
   name: "search_chat",
   description:
-    "Find remembered Telegram messages, including the bot's replies, by hybrid semantic (EmbeddingGemma 2) and bilingual lexical search. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass the exact ID to read_image to inspect one. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
+    "Find remembered Telegram messages, including the bot's replies, by hybrid semantic (EmbeddingGemma 2) and bilingual lexical search. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass exact IDs to read_image (in parallel) to inspect multiple top visual candidates—including captionless photos—before answering. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
   parameters: {
     type: "object",
     properties: {
       queries: {
         type: "array",
         description:
-          "One or more short, focused queries (2-8 words each) for hybrid semantic and lexical search. Do not add embedding task prefixes (applied automatically). Put one topic or visual scene per query and split distinct angles into separate queries instead of one long sentence. Omit the sender's name when sender_id is set; include it only when searching by name without sender_id. For images/screenshots, describe visible content and pair with media_type='image'.",
+          "One or more short, focused queries (2-8 words each) for hybrid semantic and lexical search. Do not add embedding task prefixes (applied automatically). Put one topic or visual scene per query and split distinct angles into separate queries instead of one long sentence. Omit the sender's name when sender_id is set; include it only when searching by name without sender_id. For images/screenshots, pair with media_type='image' and describe visible content (an English visual query alongside Russian often helps match captionless screenshots).",
         items: {
           type: "string",
         },
@@ -436,6 +436,7 @@ export const executeSearchChat: FunctionToolRunner = async (
       threadId: getTargetThreadId(args?.target, context),
       senderId: getFiniteNumber(args?.sender_id),
       mediaType: parseMediaType(args?.media_type),
+      ...(context.messageId > 0 ? { excludeMessageId: context.messageId } : {}),
       limit: parseSearchLimit(args?.limit),
     },
     options?.database,

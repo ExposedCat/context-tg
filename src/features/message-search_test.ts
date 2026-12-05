@@ -1405,3 +1405,76 @@ test("extractArchiveMediaTypes ignores legacy bracket markers inside typed text 
     ["image"],
   );
 });
+
+test("fuseRankedMessageLists demotes bot self-echoes and deduplicates bot image reposts", () => {
+  const userOriginal = createMessage(100, {
+    text: "![](tg://photo?id=image_wot1)\nлан нет",
+  });
+  const userCaptionless = createMessage(101, {
+    text: "![](tg://photo?id=image_wot2)",
+  });
+  const botRepost = createMessage(200, {
+    sent_by_agent: true,
+    text: "![](tg://photo?id=image_wot1)\nНашла скрин из World of Tanks",
+  });
+  const botOtherImage = createMessage(201, {
+    sent_by_agent: true,
+    text: "![](tg://photo?id=image_other)\nЕщё один ответ про World of Tanks",
+  });
+
+  const fused = fuseRankedMessageLists(
+    [
+      {
+        query: "World of Tanks",
+        matchType: "semantic",
+        weight: 1.5,
+        points: [
+          { id: "200", payload: botRepost },
+          { id: "201", payload: botOtherImage },
+          { id: "100", payload: userOriginal },
+          { id: "101", payload: userCaptionless },
+        ],
+      },
+    ],
+    4,
+    { demoteAgentMessages: true, deduplicateAgentImages: true },
+  );
+
+  deepStrictEqual(
+    fused.map((m) => m.message_id),
+    [100, 101, 201],
+  );
+});
+
+test("messageHasCaptionText distinguishes captionless photos from captioned ones", async () => {
+  const { messageHasCaptionText } = await import("./opensearch-messages.ts");
+  const base = {
+    chat_id: -1001,
+    message_id: 1,
+    sender_id: 1,
+    sender_name: "Artem",
+    date: "2026-12-04T10:00:00.000Z",
+    date_timestamp: 1796378400,
+  };
+  strictEqual(
+    messageHasCaptionText({
+      ...base,
+      text: "![](tg://photo?id=image_abc)",
+    }),
+    false,
+  );
+  strictEqual(
+    messageHasCaptionText({
+      ...base,
+      text: 'Forwarded from "Artem (@ExposedCat)"\n![](tg://photo?id=image_abc)',
+    }),
+    false,
+  );
+  strictEqual(
+    messageHasCaptionText({
+      ...base,
+      text: "![](tg://photo?id=image_abc)\nлан нет",
+    }),
+    true,
+  );
+});

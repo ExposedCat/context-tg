@@ -10,6 +10,7 @@ import {
   archiveRequest,
   extractArchiveMediaTypes,
   messageArchiveMapping,
+  messageHasCaptionText,
 } from "../features/opensearch-messages.ts";
 
 type StoredImageRow = {
@@ -199,6 +200,7 @@ export function upgradeArchiveDocument(
     ...source,
     message,
     literal: source.literal ?? message.text.normalize("NFKC").toLowerCase(),
+    has_caption_text: messageHasCaptionText(message),
     ...(revision !== undefined ? { revision } : {}),
     ...(embeddingDueAt !== undefined
       ? { embedding_due_at: embeddingDueAt }

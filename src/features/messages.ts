@@ -213,6 +213,7 @@ export type MessageSearchOptions = {
   threadId?: MessageThreadScope;
   senderId?: number;
   mediaType?: MessageMediaTypeFilter;
+  excludeMessageId?: number;
   limit?: number;
 };
 
@@ -269,7 +270,11 @@ const logError = createDebug("app:messages:error");
 
 export const CLOUDFLARE_EMBEDDING_MODEL = "@cf/google/embeddinggemma-2";
 const DEFAULT_SEARCH_LIMIT = 20;
-const RRF_RANK_CONSTANT = 60;
+const RRF_RANK_CONSTANT = 12;
+const AGENT_ECHO_DEMOTION = 0.45;
+const BOT_MENTION_PATTERN =
+  /(?:^|[^\p{L}\p{N}_])(?:лейл\p{L}*|laylo|бот\p{L}*|bot)(?:$|[^\p{L}\p{N}_])|ты\s+(?:писал|говорил|отвеч|скидыв|нашл)|you\s+(?:said|wrote|replied|sent)/iu;
+const IMAGE_ID_PATTERN = /tg:\/\/(?:photo|document)\?id=([A-Za-z0-9_-]{1,64})/g;
 const MESSAGE_INDEX_TIMEOUT_MS = 15_000;
 const MESSAGE_INDEX_RETRY_MS = 30_000;
 const MESSAGE_INDEX_RETRY_BATCH_SIZE = 16;
@@ -1541,9 +1546,32 @@ type AccumulatedSearchResult = {
   matchTypes: Set<MessageSearchMatch>;
 };
 
+type FusionOptions = {
+  demoteAgentMessages?: boolean;
+  deduplicateAgentImages?: boolean;
+};
+
+function extractImageIds(text: string): string[] {
+  const ids: string[] = [];
+  for (const match of text.matchAll(IMAGE_ID_PATTERN)) {
+    if (match[1]) ids.push(match[1]);
+  }
+  return ids;
+}
+
+function queriesMentionBot(
+  queries: readonly string[],
+  exactPhrases: readonly string[],
+): boolean {
+  return [...queries, ...exactPhrases].some((text) =>
+    BOT_MENTION_PATTERN.test(text),
+  );
+}
+
 export function fuseRankedMessageLists(
   lists: readonly RankedMessageList[],
   limit: number,
+  options: FusionOptions = {},
 ): MessageSearchResult[] {
   const results = new Map<string, AccumulatedSearchResult>();
 
@@ -1578,12 +1606,34 @@ export function fuseRankedMessageLists(
     });
   }
 
-  return [...results.values()]
-    .map(({ result, queries, matchTypes }) => ({
-      ...result,
-      queries: [...queries],
-      matched_by: [...matchTypes],
-    }))
+  let fused = [...results.values()].map(({ result, queries, matchTypes }) => ({
+    ...result,
+    score:
+      options.demoteAgentMessages && result.sent_by_agent
+        ? result.score * AGENT_ECHO_DEMOTION
+        : result.score,
+    queries: [...queries],
+    matched_by: [...matchTypes],
+  }));
+
+  if (options.deduplicateAgentImages) {
+    const humanImageIds = new Set<string>();
+    for (const item of fused) {
+      if (item.sent_by_agent) continue;
+      for (const imageId of extractImageIds(item.text)) {
+        humanImageIds.add(imageId);
+      }
+    }
+    if (humanImageIds.size > 0) {
+      fused = fused.filter((item) => {
+        if (!item.sent_by_agent) return true;
+        const ids = extractImageIds(item.text);
+        return ids.length === 0 || ids.some((id) => !humanImageIds.has(id));
+      });
+    }
+  }
+
+  return fused
     .sort(
       (left, right) =>
         right.score - left.score || right.date_timestamp - left.date_timestamp,
@@ -1595,9 +1645,10 @@ async function searchSemanticList(
   vector: number[],
   options: MessageSearchOptions,
   limit: number,
+  captionlessOnly = false,
 ): Promise<QdrantPoint[]> {
   if (APP_ENV.OPENSEARCH_URL)
-    return rankArchiveMessages(options, limit, { vector });
+    return rankArchiveMessages(options, limit, { vector, captionlessOnly });
   const response = await qdrantRequest<QdrantPoint[]>(
     getCollectionPath("/points/search"),
     {
@@ -1689,6 +1740,8 @@ export async function search(
   }
   const limit = options.limit ?? DEFAULT_SEARCH_LIMIT;
   const branchLimit = Math.max(DEFAULT_SEARCH_LIMIT, limit * 2);
+  const isImageSearch =
+    Boolean(APP_ENV.OPENSEARCH_URL) && options.mediaType === "image";
   const lists = await Promise.all([
     ...vectors.map(
       async (vector, index): Promise<RankedMessageList> => ({
@@ -1698,11 +1751,26 @@ export async function search(
         points: await searchSemanticList(vector, options, branchLimit),
       }),
     ),
+    ...(isImageSearch
+      ? vectors.map(
+          async (vector, index): Promise<RankedMessageList> => ({
+            query: queries[index],
+            matchType: "semantic",
+            weight: 1.5,
+            points: await searchSemanticList(
+              vector,
+              options,
+              branchLimit,
+              true,
+            ),
+          }),
+        )
+      : []),
     ...queries.map(
       async (query): Promise<RankedMessageList> => ({
         query,
         matchType: "lexical",
-        weight: 1,
+        weight: isImageSearch ? 0.6 : 1,
         points: await searchLexicalList(query, "lexical", options, branchLimit),
       }),
     ),
@@ -1716,7 +1784,12 @@ export async function search(
     ),
   ]);
 
-  return fuseRankedMessageLists(lists, limit);
+  const demoteAgentMessages =
+    options.senderId === undefined && !queriesMentionBot(queries, exactPhrases);
+  return fuseRankedMessageLists(lists, limit, {
+    demoteAgentMessages,
+    deduplicateAgentImages: isImageSearch,
+  });
 }
 
 function getActiveMessageIndexes(database: Database) {
