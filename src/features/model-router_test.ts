@@ -215,10 +215,12 @@ test("direct invocations bypass Smart replies while other mentions and forwards 
     const messages = JSON.parse(requests[0].input[0].content);
     strictEqual(messages.length, 1);
     ok(messages[0].includes("please compare these, laylo"));
-    strictEqual(
-      requests[1].instructions,
-      normalAgent.buildInstructions(chat.id),
-    );
+    strictEqual(requests[1].instructions, undefined);
+    deepStrictEqual(requests[1].input[0], {
+      type: "message",
+      role: "developer",
+      content: normalAgent.buildInstructions(chat.id),
+    });
     ok(
       !requests[1].tools?.some((tool) => tool.name === "set_reply_message_id"),
     );
@@ -948,10 +950,15 @@ test("routing goals preserve ordinary answers and prepend the exact fact-check r
             ["goal-router", "goal-answer"],
           );
           const answer = requests[1];
-          strictEqual(
-            answer.instructions,
-            normalAgent.buildInstructions(chat.id, normalAgent.name[0]),
-          );
+          strictEqual(answer.instructions, undefined);
+          deepStrictEqual(answer.input[0], {
+            type: "message",
+            role: "developer",
+            content: normalAgent.buildInstructions(
+              chat.id,
+              normalAgent.name[0],
+            ),
+          });
           const userMessages = answer.input.filter(
             (item) => item.role === "user",
           );
@@ -1187,7 +1194,11 @@ test("ignore ends the turn and preserves a like even if thinking is in flight", 
         const body = await request.json();
         ok(body.tools.some((tool: { name: string }) => tool.name === "ignore"));
         ok(body.tools.some((tool: { name: string }) => tool.name === "like"));
-        ok(body.instructions.includes("call like together with ignore"));
+        ok(
+          String(body.input[0]?.content).includes(
+            "call like together with ignore",
+          ),
+        );
         requested.resolve();
         await finishModel.promise;
         const result = await response(
@@ -1306,7 +1317,7 @@ test("guest requests do not expose like or ignore tools", async () => {
       strictEqual(request.url, "https://llm.test/v1/responses");
       const body = await request.json();
       capturedTools = body.tools;
-      capturedInstructions = body.instructions;
+      capturedInstructions = body.input[0]?.content;
       return response("Hello from guest mode.", 4001);
     }) as typeof fetch;
     const message = {

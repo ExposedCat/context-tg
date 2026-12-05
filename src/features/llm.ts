@@ -2167,6 +2167,14 @@ async function recordResponse(
   return responseId;
 }
 
+function createDeveloperInstructionsInput(
+  instructions: string,
+): ResponseInputItem[] {
+  return instructions
+    ? [{ type: "message", role: "developer", content: instructions }]
+    : [];
+}
+
 async function createLlmResponse(
   client: OpenAI,
   input: LlmApiInput,
@@ -2189,6 +2197,7 @@ async function createLlmResponse(
     input: ResponseInputItem[],
   ) => Promise<void>,
   allowCompaction = true,
+  transientInstructions?: string,
 ): Promise<ApiResponse> {
   throwIfAborted(signal);
   const toolDefinitions = getToolDefinitions(tools, financeMcp, calendarMcp);
@@ -2198,8 +2207,11 @@ async function createLlmResponse(
     client,
     {
       model: getConfiguredDeploymentName(model),
-      instructions,
+      ...(transientInstructions !== undefined
+        ? { instructions: transientInstructions }
+        : {}),
       input: [
+        ...createDeveloperInstructionsInput(instructions),
         ...previousInput.map(normalizeItemForRequest),
         ...input.map(normalizeItemForRequest),
       ],
@@ -2407,11 +2419,7 @@ async function createLlmResponseWithRetries(
         creditWrapUp || state.toolBudget.exhausted ? [] : tools,
         state.inputItems,
         model,
-        creditWrapUp
-          ? `${instructions}\n\n${CREDIT_LIMIT_WRAP_UP}`
-          : state.toolBudget.exhausted
-            ? `${instructions}\n\n${TOOL_LIMIT_WRAP_UP}`
-            : instructions,
+        instructions,
         settings,
         options.signal,
         creditWrapUp || state.toolBudget.exhausted
@@ -2440,6 +2448,12 @@ async function createLlmResponseWithRetries(
             segments: getResponseProgressSegments(previous, true),
           });
         },
+        true,
+        creditWrapUp
+          ? CREDIT_LIMIT_WRAP_UP
+          : state.toolBudget.exhausted
+            ? TOOL_LIMIT_WRAP_UP
+            : undefined,
       );
       const creditLimited = creditLimitedResponses.has(response);
       if (creditLimited) state.creditExhausted = true;

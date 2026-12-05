@@ -258,7 +258,13 @@ test("image input with no caption never invents a user request", async () => {
   setLlmDeploymentName("big", "test-model");
   globalThis.fetch = (async (_url, init) => {
     const body = JSON.parse(String(init?.body));
-    deepStrictEqual(body.input[0].content, [
+    strictEqual(body.instructions, undefined);
+    deepStrictEqual(body.input[0], {
+      type: "message",
+      role: "developer",
+      content: "Keep the attachment as provided.",
+    });
+    deepStrictEqual(body.input[1].content, [
       {
         type: "input_text",
         text: '<events>\n<message sender="User">\n  <content></content>\n</message>\n</events>',
@@ -301,7 +307,9 @@ test("large instructions and replayed thread context are not rejected by an appl
     const body = JSON.parse(String(init?.body));
     requests++;
     ok(JSON.stringify(body.input).length > 100000);
-    ok(body.instructions.length > 48000);
+    strictEqual(body.instructions, undefined);
+    strictEqual(body.input[0].role, "developer");
+    ok(body.input[0].content.length > 48000);
     strictEqual(body.max_output_tokens, undefined);
     const response = budgetTestAnswer(`resp_large_context_${requests}`);
     response.usage.input_tokens = 200000;
@@ -404,6 +412,8 @@ test("tool exhaustion produces a final answer with tools disabled instead of a u
           const body = JSON.parse(String(init?.body));
           requests++;
           if (!body.tools) {
+            strictEqual(body.input[0].role, "developer");
+            ok(!body.input[0].content.includes("Tool limit reached, wrap up"));
             ok(body.instructions.includes("Tool limit reached, wrap up"));
             const denied = body.input.filter(
               (item: { type: string; output?: string }) =>
@@ -413,6 +423,7 @@ test("tool exhaustion produces a final answer with tools disabled instead of a u
             strictEqual(denied.length, batchSize === 13 ? 1 : 0);
             return Response.json(budgetTestAnswer(`resp_wrap_${batchSize}`));
           }
+          strictEqual(body.instructions, undefined);
           return Response.json(
             createApiResponse(
               `resp_tool_budget_${batchSize}_${requests}`,
@@ -1131,7 +1142,7 @@ test("requestLlm uses Responses items through a function-call round", async () =
       { type: "compaction", compact_threshold: 100_000 },
     ]);
     deepStrictEqual(firstRequest.include, ["reasoning.encrypted_content"]);
-    ok(typeof firstRequest.instructions === "string");
+    strictEqual(firstRequest.instructions, undefined);
     deepStrictEqual(firstRequest.tools, [
       {
         type: "function",
@@ -1156,13 +1167,15 @@ test("requestLlm uses Responses items through a function-call round", async () =
     ]);
 
     const firstInput = firstRequest.input as Array<Record<string, unknown>>;
-    strictEqual(firstInput.length, 2);
-    deepStrictEqual(firstInput[1], {
+    strictEqual(firstInput.length, 3);
+    strictEqual(firstInput[0].role, "developer");
+    ok(typeof firstInput[0].content === "string");
+    deepStrictEqual(firstInput[2], {
       type: "message",
       role: "developer",
       content: '<new-message id="1" />',
     });
-    deepStrictEqual(firstInput[0].content, [
+    deepStrictEqual(firstInput[1].content, [
       {
         type: "input_text",
         text: [
@@ -1181,13 +1194,14 @@ test("requestLlm uses Responses items through a function-call round", async () =
     ]);
 
     const secondInput = requests[1].input as Array<Record<string, unknown>>;
-    strictEqual(secondInput.length, 4);
+    strictEqual(requests[1].instructions, undefined);
+    strictEqual(secondInput.length, 5);
     deepStrictEqual(secondInput.slice(0, firstInput.length), firstInput);
-    strictEqual(secondInput[2].type, "function_call");
-    strictEqual(secondInput[3].type, "function_call_output");
-    strictEqual(secondInput[3].call_id, "call_reply");
+    strictEqual(secondInput[3].type, "function_call");
+    strictEqual(secondInput[4].type, "function_call_output");
+    strictEqual(secondInput[4].call_id, "call_reply");
     ok(
-      String(secondInput[3].output).includes(
+      String(secondInput[4].output).includes(
         '<tool_response tool="set_reply_message_id">',
       ),
     );
@@ -1250,11 +1264,12 @@ test("native compaction prunes checkpoints and survives tool rounds, restarts an
       undefined,
       options,
     );
-    deepStrictEqual(requests[1].input[0], firstCompaction);
+    strictEqual(requests[1].input[0].role, "developer");
+    deepStrictEqual(requests[1].input[1], firstCompaction);
     ok(!JSON.stringify(requests[1].input).includes("Old context to compact"));
-    strictEqual(requests[1].input[1].type, "function_call");
-    strictEqual(requests[1].input[2].type, "function_call_output");
-    strictEqual(requests[1].input[2].call_id, "call_after_compaction");
+    strictEqual(requests[1].input[2].type, "function_call");
+    strictEqual(requests[1].input[3].type, "function_call_output");
+    strictEqual(requests[1].input[3].call_id, "call_after_compaction");
     strictEqual(first.replyMessageId, 42);
     ok(first.response_id);
     const saved = await getLlmResponseInputItems(database, first.response_id);
@@ -1267,12 +1282,14 @@ test("native compaction prunes checkpoints and survives tool rounds, restarts an
       inputItems: saved,
     });
     await requestLlm("Continue", [], "resp_compacted_restart", options);
-    deepStrictEqual(requests[2].input.slice(0, 2), saved);
+    strictEqual(requests[2].input[0].role, "developer");
+    deepStrictEqual(requests[2].input.slice(1, 3), saved);
     ok(!JSON.stringify(requests[2].input).includes("opaque-first-state"));
 
     // Replying to an older checkpoint retains that branch's compaction state.
     await requestLlm("Branch", [], "resp_compacted_1", options);
-    deepStrictEqual(requests[3].input[0], firstCompaction);
+    strictEqual(requests[3].input[0].role, "developer");
+    deepStrictEqual(requests[3].input[1], firstCompaction);
     const interrupted = requests[3].input.find(
       (item) => item.type === "function_call_output",
     );
@@ -1390,7 +1407,8 @@ test("successive rejected encrypted reasoning items recover a persisted thread w
       requests[2].input,
       requests[1].input.filter((item) => item.id !== secondRejected.id),
     );
-    deepStrictEqual(requests[1].input[0], compaction);
+    strictEqual(requests[1].input[0].role, "developer");
+    deepStrictEqual(requests[1].input[1], compaction);
     ok(requests[1].input.some((item) => item.id === valid.id));
     ok(result.response_id);
     const saved = await getLlmResponseInputItems(database, result.response_id);
@@ -1509,7 +1527,8 @@ test("encrypted reasoning recovery is bounded and never drops compaction or repa
       globalThis.fetch = (async (input, init) => {
         calls++;
         const body = await new Request(input, init).json();
-        deepStrictEqual(body.input[0], compaction);
+        strictEqual(body.input[0].role, "developer");
+        deepStrictEqual(body.input[1], compaction);
         return Response.json(
           {
             error: {
@@ -1742,7 +1761,8 @@ test("failed model steps preserve retrieval results alongside compaction state",
     const savedFailure = await getLlmResponseInputItems(database, checkpoint);
     ok(JSON.stringify(savedFailure).includes("UNCONSUMED_PAGE_PAYLOAD"));
     await requestLlm("Retry", [], checkpoint, options);
-    deepStrictEqual(requests[1].input[0], compaction);
+    strictEqual(requests[1].input[0].role, "developer");
+    deepStrictEqual(requests[1].input[1], compaction);
     ok(JSON.stringify(requests[1].input).includes("UNCONSUMED_PAGE_PAYLOAD"));
     const savedSuccess = await getLlmResponseInputItems(
       database,
@@ -2807,7 +2827,8 @@ test("failed tool follow-up preserves the complete context for the next turn", a
     const resumedInput = requests.at(-1)?.input as Array<
       Record<string, unknown>
     >;
-    strictEqual(resumedInput.length, 9);
+    strictEqual(resumedInput.length, 10);
+    strictEqual(resumedInput[0].role, "developer");
     ok(JSON.stringify(resumedInput).includes("pineapple"));
     ok(JSON.stringify(resumedInput).includes("Reply to message 42"));
     const toolOutput = resumedInput.find(
@@ -3033,12 +3054,14 @@ test("memory snapshots and memo events preserve replay prefixes across tools and
       options,
     );
     strictEqual(requests.length, 2);
-    ok(String(requests[0].input[0].content).startsWith("<memory>"));
-    ok(String(requests[0].input[0].content).includes("Opening memory"));
-    ok(String(requests[0].input[1].content).startsWith("<events>"));
-    ok(!requests[0].instructions.includes("<memory>" + "\n"));
-    ok(!requests[0].instructions.includes("<metadata>"));
-    ok(!requests[0].instructions.includes("https://t.me/c/500/"));
+    strictEqual(requests[0].instructions, undefined);
+    strictEqual(requests[0].input[0].role, "developer");
+    ok(String(requests[0].input[1].content).startsWith("<memory>"));
+    ok(String(requests[0].input[1].content).includes("Opening memory"));
+    ok(String(requests[0].input[2].content).startsWith("<events>"));
+    ok(!String(requests[0].input[0].content).includes("<memory>" + "\n"));
+    ok(!String(requests[0].input[0].content).includes("<metadata>"));
+    ok(!String(requests[0].input[0].content).includes("https://t.me/c/500/"));
     deepStrictEqual(
       requests[1].input.slice(0, requests[0].input.length),
       requests[0].input,
@@ -3078,7 +3101,7 @@ test("memory snapshots and memo events preserve replay prefixes across tools and
       String(item.content).includes('action="remove"'),
     );
     ok(String(removal?.content).includes(`id="${old.id}"`));
-    strictEqual(requests[2].instructions, requests[0].instructions);
+    deepStrictEqual(requests[2].input[0], requests[0].input[0]);
     await requestLlm(
       "Continue again",
       ["remember"],
@@ -3215,7 +3238,10 @@ test("troll requests load the current chat trolling mode, including follow-ups",
   const { setTrollingMode } = await import("./trolling-mode.ts");
   const database = await initDatabase()();
   const originalFetch = globalThis.fetch;
-  const requests: Array<Record<string, unknown>> = [];
+  const requests: Array<{
+    instructions?: string;
+    input: Array<{ role?: string; content?: unknown }>;
+  }> = [];
   setLlmDeploymentName("openminded", "test-troll-model");
   globalThis.fetch = (async (_input, init) => {
     requests.push(JSON.parse(String(init?.body)));
@@ -3252,27 +3278,27 @@ test("troll requests load the current chat trolling mode, including follow-ups",
       );
     const first = await call(500);
     ok(
-      String(requests[0].instructions).includes(
+      String(requests[0].input[0].content).includes(
         "This chat's trolling mode is clean.",
       ),
     );
     await setTrollingMode(database, 500, "mild");
     const second = await call(500, first.response_id);
     ok(
-      String(requests[1].instructions).includes(
+      String(requests[1].input[0].content).includes(
         "This chat's trolling mode is mild.",
       ),
     );
     await call(501);
     ok(
-      String(requests[2].instructions).includes(
+      String(requests[2].input[0].content).includes(
         "This chat's trolling mode is clean.",
       ),
     );
     await setTrollingMode(database, 500, "clean");
     await call(500, second.response_id);
     ok(
-      String(requests[3].instructions).includes(
+      String(requests[3].input[0].content).includes(
         "This chat's trolling mode is clean.",
       ),
     );
@@ -3291,11 +3317,13 @@ test("troll requests load the current chat trolling mode, including follow-ups",
     await setTrollingMode(database, 500, "aggressive");
     await call(500, second.response_id);
     ok(
-      String(requests[4].instructions).includes(
+      String(requests[4].input[0].content).includes(
         "This chat's trolling mode is aggressive.",
       ),
     );
-    ok(String(requests[4].instructions).includes("crude, profane, chaotic"));
+    ok(
+      String(requests[4].input[0].content).includes("crude, profane, chaotic"),
+    );
     strictEqual(requests.length, 5);
   } finally {
     globalThis.fetch = originalFetch;

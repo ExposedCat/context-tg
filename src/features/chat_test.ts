@@ -527,7 +527,7 @@ test("trigger aliases persist through replies and update on explicit triggers", 
   api.sendChatAction = () => Promise.resolve(true);
   globalThis.fetch = (async (_input, init) => {
     const payload = JSON.parse(String(init?.body));
-    instructions.push(payload.instructions);
+    instructions.push(payload.input[0]?.content);
     return new Response(
       JSON.stringify({
         id: `resp_alias_${instructions.length}`,
@@ -1984,6 +1984,7 @@ test("normal and guest requests send every rich-message image to the model", asy
           };
           const inputs: Array<
             Array<{
+              role?: string;
               content:
                 | string
                 | Array<{
@@ -2118,11 +2119,13 @@ test("normal and guest requests send every rich-message image to the model", asy
           });
           strictEqual(inputs.length, 1, `${guest}/${source}`);
           deepStrictEqual(downloads, fileIds, `${guest}/${source}`);
-          const content = inputs[0].flatMap((item) =>
-            typeof item.content === "string"
-              ? [{ type: "input_text", text: item.content }]
-              : item.content,
-          );
+          const content = inputs[0]
+            .filter((item) => item.role !== "developer")
+            .flatMap((item) =>
+              typeof item.content === "string"
+                ? [{ type: "input_text", text: item.content }]
+                : item.content,
+            );
           deepStrictEqual(
             content
               .filter((item) => item.type === "input_image")

@@ -146,7 +146,12 @@ test("native successors retain instructions, ordered history, usage and multiple
   const f = await fixture((ws, packet) => {
     received.push(packet);
     if (packet.type === "response.create") {
-      strictEqual(packet.instructions, "Stable system prompt");
+      strictEqual(packet.instructions, undefined);
+      deepStrictEqual(packet.input?.[0], {
+        type: "message",
+        role: "developer",
+        content: "Stable system prompt",
+      });
       strictEqual(packet.store, false);
       strictEqual(packet.context_management, undefined);
       start(ws, "first");
@@ -463,13 +468,18 @@ test("native steering compacts prior history before the new turn and retains pre
       start(ws, `compact${creates}`);
       if (creates === 2) {
         ok(packet.input);
-        strictEqual(packet.input[0].type, "message");
-        strictEqual(packet.input[0].role, "user");
-        strictEqual(packet.input[1].type, "compaction");
-        strictEqual(packet.input[1].encrypted_content, "opaque-window");
-        strictEqual(packet.input[2].type, "message");
-        strictEqual(packet.input[2].role, "user");
-        ok(JSON.stringify(packet.input[2]).includes("Follow-up"));
+        deepStrictEqual(packet.input[0], {
+          type: "message",
+          role: "developer",
+          content: "Stable system prompt",
+        });
+        strictEqual(packet.input[1].type, "message");
+        strictEqual(packet.input[1].role, "user");
+        strictEqual(packet.input[2].type, "compaction");
+        strictEqual(packet.input[2].encrypted_content, "opaque-window");
+        strictEqual(packet.input[3].type, "message");
+        strictEqual(packet.input[3].role, "user");
+        ok(JSON.stringify(packet.input[3]).includes("Follow-up"));
       }
       finish(
         ws,
@@ -638,12 +648,17 @@ test("native steering compacts only completed prefix during a tool loop and keep
         return;
       }
       ok(packet.input);
-      strictEqual(packet.input[0].type, "compaction");
-      strictEqual(packet.input[1].type, "reasoning");
-      strictEqual(packet.input[2].type, "function_call");
-      strictEqual(packet.input[2].call_id, "call_2");
-      strictEqual(packet.input[3].type, "function_call_output");
+      deepStrictEqual(packet.input[0], {
+        type: "message",
+        role: "developer",
+        content: "Stable system prompt",
+      });
+      strictEqual(packet.input[1].type, "compaction");
+      strictEqual(packet.input[2].type, "reasoning");
+      strictEqual(packet.input[3].type, "function_call");
       strictEqual(packet.input[3].call_id, "call_2");
+      strictEqual(packet.input[4].type, "function_call_output");
+      strictEqual(packet.input[4].call_id, "call_2");
       finish(ws, result("tool3", "Finished after tool compaction"));
     },
     async (request) => {

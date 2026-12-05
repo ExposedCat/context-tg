@@ -164,7 +164,7 @@ test("two active streams publish batches and both finish once a parallel task dr
   const requests: Array<ReturnType<typeof requestLlm>> = [];
   globalThis.fetch = (async (_url, init) => {
     const body = JSON.parse(String(init?.body));
-    if (body.instructions.includes("daily credit limit has been reached")) {
+    if (body.instructions?.includes("daily credit limit has been reached")) {
       finals++;
       strictEqual(body.tools, undefined);
       return sse([
