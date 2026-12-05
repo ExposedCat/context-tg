@@ -2530,11 +2530,12 @@ async function handleChatRequest(
       return;
     }
   }
+  const isFactCheck = routingGoal === "factcheck";
   const thread = options.thread;
   const taskText =
     options.taskText ??
     (forwardBatch
-      ? `${routingGoal === "factcheck" ? "Fact-check" : "Review"} ${forwardBatch.length} forwarded posts`
+      ? `${isFactCheck ? "Fact-check" : "Review"} ${forwardBatch.length} forwarded posts`
       : stripMessageAgentName(text, ctx.me.username));
   const threadId =
     thread?.thread_id ??
@@ -2659,6 +2660,7 @@ async function handleChatRequest(
       };
     }
     if (
+      !isFactCheck &&
       !(options.routeModel && isForwardedMessage(message)) &&
       (await getChatProgressEnabled(ctx.database, chatId))
     ) {
@@ -2731,7 +2733,9 @@ async function handleChatRequest(
               if (progress.segments)
                 progressUpdates?.add(splitProgressSegments(progress.segments));
             },
-            onWarning: (error) => sendLlmWarning(ctx, message, error),
+            onWarning: isFactCheck
+              ? undefined
+              : (error) => sendLlmWarning(ctx, message, error),
             signal: taskAbortController.signal,
           };
 
@@ -2897,6 +2901,10 @@ async function handleChatRequest(
             ...getReplyDeliveryOptions(message, undefined),
           }),
       );
+      return;
+    }
+
+    if (isFactCheck) {
       return;
     }
 

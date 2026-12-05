@@ -170,7 +170,8 @@ or `large` (`large` uses the `big` deployment). The router chooses an ordinary
 answer or a fact-check for a single forward or a batch. Fact-check instructions are saved in
 conversation history as a separate user message immediately before the post or
 batch. Declined forwards create no response task and spend no request or answer
-credits. A failed or invalid verdict produces no reply. Existing quotas and
+credits. A failed or invalid verdict produces no reply; failed fact-checks are
+logged without posting an error to the chat. Existing quotas and
 cancellation still apply. Periodic proactive and trolling responses are
 suppressed while Smart replies is active.
 

@@ -1480,3 +1480,237 @@ test("router enforces its verdict and reports tokens without exposing internal o
     setLlmDeploymentName("router", previous);
   }
 });
+
+test("fact-check failures stay out of chat while routed answers still report errors", async () => {
+  const { getTask } = await import("./tasks.ts");
+  const database = await initDatabase()();
+  const originalFetch = globalThis.fetch;
+  const previous = {
+    small: LLM_DEPLOYMENTS.small.deploymentName,
+    router: LLM_DEPLOYMENTS.router.deploymentName,
+  };
+  const chat = { id: -2001, type: "supergroup", title: "Test" } as const;
+  const sender = { id: 1, is_bot: false, first_name: "User" };
+  const bot = {
+    id: 42,
+    is_bot: true,
+    first_name: "Bot",
+    username: "test_bot",
+  } as Context["me"];
+  const api = new Api("test");
+  const sentRich: string[] = [];
+  const sentText: string[] = [];
+  let goal: "answer" | "factcheck" = "factcheck";
+  let modelMode: "content_filter" | "auth_error" = "content_filter";
+  let modelCalls = 0;
+
+  api.sendChatAction = async () => true;
+  api.sendRichMessage = async (_chatId, content) => {
+    sentRich.push(content.markdown ?? "");
+    return {
+      message_id: 9000 + sentRich.length,
+      date: 1,
+      chat,
+      from: bot,
+      rich_message: { blocks: [] },
+    };
+  };
+  api.sendMessage = async (_chatId, text) => {
+    sentText.push(text);
+    return {
+      message_id: 9500 + sentText.length,
+      date: 1,
+      chat,
+      from: bot,
+      text,
+    };
+  };
+  api.getFile = async () => {
+    throw new Error("Telegram file unavailable");
+  };
+
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init);
+    strictEqual(request.url, "https://llm.test/v1/responses");
+    const body = await request.json();
+    if (body.model === "failure-router") {
+      return response(
+        JSON.stringify({ respond: true, model: "small", goal }),
+        5000 + ++modelCalls,
+      );
+    }
+    modelCalls++;
+    if (modelMode === "content_filter") {
+      return Response.json(
+        {
+          error: {
+            code: "content_policy_violation",
+            type: "invalid_request_error",
+            message: "Filtered",
+          },
+        },
+        { status: 400 },
+      );
+    }
+    return Response.json(
+      { error: { code: "401", message: "Unauthorized" } },
+      { status: 401 },
+    );
+  }) as typeof fetch;
+
+  const makeContext = (message: Record<string, unknown>, updateId: number) => {
+    const ctx = new GrammyContext(
+      { update_id: updateId, message } as never,
+      api,
+      bot,
+    ) as Context;
+    ctx.database = database;
+    ctx.telemetry = { event: () => {} } as Context["telemetry"];
+    return ctx;
+  };
+
+  const forwardOrigin = {
+    type: "channel" as const,
+    date: 1,
+    chat: { id: -9999, type: "channel" as const, title: "Channel" },
+    message_id: 1,
+  };
+
+  try {
+    await persistChatRouterEnabled(database, chat.id, true);
+    setLlmDeploymentName("router", "failure-router");
+    setLlmDeploymentName("small", "failure-answer");
+
+    goal = "factcheck";
+    modelMode = "content_filter";
+    modelCalls = 0;
+    await receiveForwardBatch(() =>
+      chatComposer.middleware()(
+        makeContext(
+          {
+            message_id: 101,
+            date: 1,
+            chat,
+            from: sender,
+            text: "A forwarded factual claim",
+            forward_origin: forwardOrigin,
+          },
+          1,
+        ),
+        async () => {
+          throw new Error("Forward should be handled");
+        },
+      ),
+    );
+    ok(modelCalls > 1);
+    strictEqual(sentRich.length, 0);
+    strictEqual(sentText.length, 0);
+    strictEqual(
+      (await getTask(database, { chat_id: chat.id, message_id: 101 }))?.status,
+      "failed",
+    );
+
+    modelMode = "auth_error";
+    modelCalls = 0;
+    await chatComposer.middleware()(
+      makeContext(
+        {
+          message_id: 102,
+          date: 1,
+          chat,
+          from: { id: 6361268755, is_bot: true, first_name: "XBot" },
+          rich_message: {
+            blocks: [
+              {
+                type: "paragraph",
+                text: [
+                  "A factual claim ",
+                  {
+                    type: "url",
+                    text: "post",
+                    url: "https://x.com/news/status/123",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        2,
+      ),
+      async () => {
+        throw new Error("Linked bot post should be handled");
+      },
+    );
+    strictEqual(modelCalls, 2);
+    strictEqual(sentRich.length, 0);
+    strictEqual(sentText.length, 0);
+    strictEqual(
+      (await getTask(database, { chat_id: chat.id, message_id: 102 }))?.status,
+      "failed",
+    );
+
+    modelCalls = 0;
+    await receiveForwardBatch(() =>
+      chatComposer.middleware()(
+        makeContext(
+          {
+            message_id: 103,
+            date: 1,
+            chat,
+            from: sender,
+            caption: "A forwarded claim with photo",
+            photo: [
+              {
+                file_id: "broken-photo",
+                file_unique_id: "broken-photo",
+                width: 10,
+                height: 10,
+              },
+            ],
+            forward_origin: forwardOrigin,
+          },
+          3,
+        ),
+        async () => {
+          throw new Error("Forward should be handled");
+        },
+      ),
+    );
+    strictEqual(modelCalls, 1);
+    strictEqual(sentRich.length, 0);
+    strictEqual(sentText.length, 0);
+    strictEqual(
+      (await getTask(database, { chat_id: chat.id, message_id: 103 }))?.status,
+      "failed",
+    );
+
+    goal = "answer";
+    modelMode = "auth_error";
+    modelCalls = 0;
+    await receiveForwardBatch(() =>
+      chatComposer.middleware()(
+        makeContext(
+          {
+            message_id: 104,
+            date: 1,
+            chat,
+            from: sender,
+            text: "A forwarded question?",
+            forward_origin: forwardOrigin,
+          },
+          4,
+        ),
+        async () => {},
+      ),
+    );
+    strictEqual(modelCalls, 2);
+    strictEqual(sentRich.length, 1);
+    ok(sentRich[0].includes("Failed to generate response"));
+    strictEqual(sentText.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setLlmDeploymentName("router", previous.router);
+    setLlmDeploymentName("small", previous.small);
+    await database.destroy();
+  }
+});
