@@ -13,7 +13,11 @@ import { safelyMaybeSendAutomaticResponse } from "./features/automatic-responses
 import { banishComposer } from "./features/banish.ts";
 import { calendarComposer } from "./features/calendar.ts";
 import { startCalendarWatchDispatcher } from "./features/calendar-watch.ts";
-import { chatComposer, isSmartForwardUpdate } from "./features/chat.ts";
+import {
+  chatComposer,
+  handlePollWakeRequest,
+  isSmartForwardUpdate,
+} from "./features/chat.ts";
 import type { Database } from "./features/database.ts";
 import {
   createEmojiPackTransformer,
@@ -27,6 +31,7 @@ import {
   setIndexedTextMessageHandler,
   startMessageIndexDispatcher,
 } from "./features/messages.ts";
+import { pollsComposer, startPollDispatcher } from "./features/polls.ts";
 import { createPrivateTopicMiddleware } from "./features/private-topics.ts";
 import { startScheduleDispatcher } from "./features/schedules.ts";
 import { stateComposer } from "./features/state.ts";
@@ -161,8 +166,13 @@ export function initBot(token: string, database: Database) {
     return next();
   });
   bot.use(async (ctx, next) => {
-    // Smart forwards have their own batching, including bursts over ten updates.
-    if (await isSmartForwardUpdate(ctx, database)) return await next();
+    // Smart forwards and poll state updates have their own batching/debouncing.
+    if (
+      ctx.poll ||
+      ctx.pollAnswer ||
+      (await isSmartForwardUpdate(ctx, database))
+    )
+      return await next();
     return await limitUserUpdates(ctx, next);
   });
 
@@ -171,6 +181,7 @@ export function initBot(token: string, database: Database) {
   bot.use(rememberVoiceBeforeTranscription);
   bot.use(voiceTranscriptionComposer);
   bot.use(messagesComposer);
+  bot.use(pollsComposer);
   bot.use(banishComposer);
   bot.use(emojiPacksComposer);
   bot.use(calendarComposer);
@@ -210,6 +221,9 @@ export function initBot(token: string, database: Database) {
     }
 
     await startScheduleDispatcher(database, bot.api);
+    await startPollDispatcher(database, bot.api, (event) =>
+      handlePollWakeRequest(database, bot.api, event),
+    );
     startCalendarWatchDispatcher(database, bot.api);
     startMessageIndexDispatcher(database, bot.api);
     await bot.api.deleteWebhook();

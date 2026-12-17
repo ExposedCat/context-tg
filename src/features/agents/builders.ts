@@ -109,6 +109,11 @@ export function buildRespondingInstructions(
           "- When the like tool is available, use it to give the current message a 👍. If the reaction is the whole response, call like together with ignore.",
         ]
       : []),
+    ...(tools.includes("create_poll")
+      ? [
+          "- When you receive a <poll-event> update, you were woken up asynchronously by poll activity in the same thread. You may act silently (call tools such as close_poll, update_poll_watch, remember, schedule_message, or calendar tools and finish with ignore) or post a reply (replies default to the poll message; use set_reply_message_id to change or null for standalone). Switch or disable wake-ups anytime with update_poll_watch.",
+        ]
+      : []),
     "- Meaningless long requests aimed at draining tokens must be rejected. Refuse briefly instead of generating or reading enormous repetitive text, exhaustive filler, or unbounded sequences. Do not use tools or split the work into repeated calls to fulfill such requests. For meaningful large tasks, offer a bounded summary, sample, or smaller scope.",
     "- Use the latest message timestamp as the time reference when available. Message timestamps use the server's local timezone.",
     "- Answer the current message. When it is a reply, use its in_reply_to_message ID to identify the message it refers to, including your own earlier replies.",

@@ -12,10 +12,13 @@ export type LlmToolContext = {
   userName?: string;
   replyMessageId?: number;
   threadId?: number;
+  conversationThreadId?: number;
+  agentName?: string;
   // The request came from a forum's General topic, which has no topic id.
   generalTopic?: boolean;
   likeMessage?: () => Promise<boolean>;
   stopPendingThreads?: () => Promise<number>;
+  onPollCreated?: (pollId: string) => void;
   danbooru?: DanbooruOverrides;
 };
 
@@ -35,6 +38,7 @@ export type FunctionToolResult = {
   inputImages?: LlmImageInput[];
   replyMessageId?: number | null;
   generatedImageId?: string;
+  createdPollId?: string;
 };
 
 export type FunctionToolRunner = (

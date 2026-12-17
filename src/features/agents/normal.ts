@@ -40,6 +40,10 @@ export const tools = [
   "cancel_scheduled_message",
   "remember",
   "forget",
+  "create_poll",
+  "close_poll",
+  "get_poll",
+  "update_poll_watch",
 ] satisfies ToolName[];
 
 export function buildInstructions(

@@ -147,26 +147,24 @@ export function getUsageOwner(ctx: Context, guest = false): number {
   return ctx.chat.id;
 }
 
-export function createTextCreditCharge(
-  ctx: Context,
-  guest = false,
+export function createChatTextCreditCharge(
+  database: Database,
+  chatId: number,
+  options?: {
+    emit?: Context["telemetry"]["event"];
+    chatType?: "private" | "group";
+    guest?: boolean;
+  },
 ): TextCreditCharge {
-  if (isBotAdmin(ctx)) {
-    return {
-      hasRemaining: async () => true,
-      charge: async () => true,
-    };
-  }
-  const chatId = getUsageOwner(ctx, guest);
   return {
-    hasRemaining: () => hasUsageRemaining(ctx.database, chatId),
+    hasRemaining: () => hasUsageRemaining(database, chatId),
     charge: async (tokens) => {
       if (!Number.isSafeInteger(tokens) || tokens < 0)
         throw new Error("Invalid token usage.");
       // Serialize the read and debit so parallel batches share one balance.
       // Only real output is charged; excess output and final wrap-ups are free
       // once a finite balance reaches its quota.
-      const result = await ctx.database.transaction().execute(async (db) => {
+      const result = await database.transaction().execute(async (db) => {
         const date = getUsageDate();
         const status = await getUsageStatus(db, chatId, date);
         const remaining = await getRemainingTextTokens(db, chatId, date);
@@ -181,19 +179,37 @@ export function createTextCreditCharge(
           remaining: status.unlimited || remaining > charged,
         };
       });
-      if (result.charged > 0)
-        ctx.telemetry.event("credit_usage", {
+      if (result.charged > 0 && options?.emit)
+        options.emit("credit_usage", {
           credits: result.charged / TOKENS_PER_CREDIT,
           credit_kind: "text",
           usage_owner: chatId,
           usage_limit: result.unlimited ? "unlimited" : "limited",
-          chat_type: ctx.chat?.type === "private" ? "private" : "group",
-          mode: guest ? "guest" : "normal",
+          chat_type: options.chatType ?? "group",
+          mode: options.guest ? "guest" : "normal",
           tools: [],
         });
       return result.remaining;
     },
   };
+}
+
+export function createTextCreditCharge(
+  ctx: Context,
+  guest = false,
+): TextCreditCharge {
+  if (isBotAdmin(ctx)) {
+    return {
+      hasRemaining: async () => true,
+      charge: async () => true,
+    };
+  }
+  const chatId = getUsageOwner(ctx, guest);
+  return createChatTextCreditCharge(ctx.database, chatId, {
+    emit: ctx.telemetry.event,
+    chatType: ctx.chat?.type === "private" ? "private" : "group",
+    guest,
+  });
 }
 export async function consumeUsage(
   database: Database,
@@ -228,29 +244,45 @@ async function consumeTextTokens(
   });
   return { ...(await getUsageStatus(database, chatId, date)), ok };
 }
-export function createCreditCharge(ctx: Context, guest = false): CreditCharge {
-  if (isBotAdmin(ctx)) return async () => {};
-  const owner = getUsageOwner(ctx, guest);
+export function createChatCreditCharge(
+  database: Database,
+  chatId: number,
+  options?: {
+    emit?: Context["telemetry"]["event"];
+    chatType?: "private" | "group";
+    guest?: boolean;
+  },
+): CreditCharge {
   return async (kind, tool) => {
     const amount = CREDIT_PRICES[kind];
     const status = Number.isInteger(amount)
-      ? await consumeUsage(ctx.database, owner, amount)
+      ? await consumeUsage(database, chatId, amount)
       : await consumeTextTokens(
-          ctx.database,
-          owner,
+          database,
+          chatId,
           Math.ceil(amount * TOKENS_PER_CREDIT),
         );
     if (!status.ok) throw new CreditLimitError(status, amount);
-    ctx.telemetry.event("credit_usage", {
+    options?.emit?.("credit_usage", {
       credits: amount,
       credit_kind: kind,
-      usage_owner: owner,
+      usage_owner: chatId,
       usage_limit: status.unlimited ? "unlimited" : "limited",
-      chat_type: ctx.chat?.type === "private" ? "private" : "group",
-      mode: guest ? "guest" : "normal",
+      chat_type: options.chatType ?? "group",
+      mode: options.guest ? "guest" : "normal",
       tools: tool ? [tool] : [],
     });
   };
+}
+
+export function createCreditCharge(ctx: Context, guest = false): CreditCharge {
+  if (isBotAdmin(ctx)) return async () => {};
+  const owner = getUsageOwner(ctx, guest);
+  return createChatCreditCharge(ctx.database, owner, {
+    emit: ctx.telemetry.event,
+    chatType: ctx.chat?.type === "private" ? "private" : "group",
+    guest,
+  });
 }
 export function parseUsageCommand(
   text: string,

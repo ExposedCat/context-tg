@@ -99,6 +99,12 @@ import {
   rememberTelegramMessage,
   retryInaudibleVoiceMessages,
 } from "./messages.ts";
+import {
+  formatLivePollContextXml,
+  linkPollsToThread,
+  type PollWakeEvent,
+  updatePollResponseId,
+} from "./polls.ts";
 import { PROACTIVE_TRIGGER_CHANCE } from "./proactive.ts";
 import {
   AGENT_STOP_REASON,
@@ -145,6 +151,9 @@ import {
 } from "./threads.ts";
 import {
   type CreditCharge,
+  CreditLimitError,
+  createChatCreditCharge,
+  createChatTextCreditCharge,
   createCreditCharge,
   createTextCreditCharge,
   getUsageOwner,
@@ -307,6 +316,9 @@ const PROACTIVE_DISABLED_TOOLS = new Set<ToolName>([
   "cancel_scheduled_message",
   "remember",
   "forget",
+  "create_poll",
+  "close_poll",
+  "update_poll_watch",
 ]);
 const UNSUPPORTED_CAPTIONED_MEDIA_TYPES = [
   { key: "animation", label: "animation" },
@@ -874,6 +886,15 @@ async function buildReplyRequestMessages(
       ? formatStoredMessageXml(storedReply)
       : undefined);
 
+  const livePollContext =
+    message.chat?.id !== undefined && reply?.message_id !== undefined
+      ? await formatLivePollContextXml(
+          database,
+          message.chat.id,
+          reply.message_id,
+        )
+      : undefined;
+
   return [
     ...ancestors.reverse().map((ancestor) => ({
       text: formatStoredMessageXml(ancestor),
@@ -888,6 +909,7 @@ async function buildReplyRequestMessages(
           },
         ]
       : []),
+    ...(livePollContext ? [{ text: livePollContext, message: undefined }] : []),
     { text: currentMessageText, message, imageMessages },
   ];
 }
@@ -1789,18 +1811,21 @@ async function getDeliveredReplyThread(
   }
 }
 
-async function sendRichMarkdownResponse(
-  ctx: Context,
-  message: TextMessage,
+async function sendRichMarkdownToChat(
+  database: Database,
+  api: Api,
+  chatId: number,
+  deliveryOptions: {
+    message_thread_id?: number;
+    reply_parameters?: {
+      message_id: number;
+      allow_sending_without_reply: true;
+    };
+  },
   response: string | FormattedLlmResponse,
-  replyMessageId?: number | null,
   signal?: AbortSignal,
   thread?: DeliveredThread,
 ): Promise<SentRichMarkdownMessage[]> {
-  if (!ctx.chat) {
-    return [];
-  }
-
   const sentMessages: SentRichMarkdownMessage[] = [];
   const uploads = new Map<string, InputFile>();
   const markdown = await prepareRichMarkdownResponse(
@@ -1816,21 +1841,16 @@ async function sendRichMarkdownResponse(
   const content = normalizeRichMarkdown(markdown.trim() ? markdown : "Done.");
 
   for (const chunk of splitRichMarkdownMessage(content)) {
-    const media = await resolveRichMessageImageMedia(
-      ctx.database,
-      chunk,
-      uploads,
-    );
+    const media = await resolveRichMessageImageMedia(database, chunk, uploads);
     signal?.throwIfAborted();
-    const chatId = ctx.chat.id;
-    const sentMessage = await sendAndLinkThread(ctx.database, thread, () =>
-      ctx.api.sendRichMessage(
+    const sentMessage = await sendAndLinkThread(database, thread, () =>
+      api.sendRichMessage(
         chatId,
         {
           markdown: chunk,
           ...(media.length > 0 ? { media } : {}),
         },
-        getReplyDeliveryOptions(message, replyMessageId),
+        deliveryOptions,
         signal as unknown as TelegramAbortSignal,
       ),
     );
@@ -1842,6 +1862,200 @@ async function sendRichMarkdownResponse(
   }
 
   return sentMessages;
+}
+
+async function sendRichMarkdownResponse(
+  ctx: Context,
+  message: TextMessage,
+  response: string | FormattedLlmResponse,
+  replyMessageId?: number | null,
+  signal?: AbortSignal,
+  thread?: DeliveredThread,
+): Promise<SentRichMarkdownMessage[]> {
+  if (!ctx.chat) {
+    return [];
+  }
+
+  return await sendRichMarkdownToChat(
+    ctx.database,
+    ctx.api,
+    ctx.chat.id,
+    getReplyDeliveryOptions(message, replyMessageId),
+    response,
+    signal,
+    thread,
+  );
+}
+
+async function finalizeCreatedPolls(
+  database: Database,
+  pollIds: Set<string>,
+  link: {
+    threadId: number;
+    agentId: AgentDefinition["id"];
+    agentName: string;
+    responseId?: string;
+  },
+): Promise<void> {
+  if (pollIds.size === 0) return;
+  const ids = [...pollIds];
+  pollIds.clear();
+  try {
+    const linked = await linkPollsToThread(database, ids, link);
+    for (const poll of linked) {
+      if (!poll.response_id) continue;
+      await saveThread(database, {
+        chat_id: poll.chat_id,
+        message_id: poll.message_id,
+        thread_id: poll.thread_id,
+        agent_id: poll.agent_id,
+        agent_name: poll.agent_name,
+        response_id: poll.response_id,
+      });
+    }
+  } catch (error) {
+    logError("Failed to link created polls to thread:", { ids, error });
+  }
+}
+
+export async function handlePollWakeRequest(
+  database: Database,
+  api: Api,
+  event: PollWakeEvent,
+): Promise<void> {
+  const { poll } = event;
+  const chatId = poll.chat_id;
+
+  if (!(await hasUsageRemaining(database, chatId))) {
+    return;
+  }
+
+  const chargeCredits = createChatCreditCharge(database, chatId);
+  const textCredits = createChatTextCreditCharge(database, chatId);
+  try {
+    await chargeCredits("request");
+  } catch (error) {
+    if (error instanceof CreditLimitError) return;
+    throw error;
+  }
+
+  const agent = getAgentById(poll.agent_id) ?? normalAgent;
+  const agentName = poll.agent_name ?? agent.name[0];
+  const createdPollIds = new Set<string>();
+  let latestResponseId = poll.response_id ?? undefined;
+
+  const toolContext: LlmToolContext = {
+    chatId,
+    messageId: poll.message_id,
+    threadId: poll.topic_id ?? undefined,
+    conversationThreadId: poll.thread_id,
+    agentName,
+    onPollCreated: (pollId) => {
+      createdPollIds.add(pollId);
+    },
+  };
+
+  try {
+    const llmResponse = await requestLlm(
+      event.eventXml,
+      agent.tools,
+      poll.response_id ?? undefined,
+      {
+        toolBudget: new LlmToolBudget(),
+        textCredits,
+        chargeCredits,
+        database,
+        api,
+        context: toolContext,
+        agentId: agent.id,
+        preparePlots: true,
+        suppressRequestMarker: true,
+      },
+      agent.buildInstructions(chatId, agentName),
+      agent.MODEL,
+    );
+
+    for (const pollId of llmResponse.createdPollIds) {
+      createdPollIds.add(pollId);
+    }
+
+    if (llmResponse.response_id) {
+      latestResponseId = llmResponse.response_id;
+      await updatePollResponseId(
+        database,
+        poll.poll_id,
+        llmResponse.response_id,
+      );
+      await saveThread(database, {
+        chat_id: chatId,
+        message_id: poll.message_id,
+        thread_id: poll.thread_id,
+        agent_id: agent.id,
+        agent_name: agentName,
+        response_id: llmResponse.response_id,
+      });
+    }
+
+    await finalizeCreatedPolls(database, createdPollIds, {
+      threadId: poll.thread_id,
+      agentId: agent.id,
+      agentName,
+      responseId: latestResponseId,
+    });
+
+    if (llmResponse.ignored) {
+      return;
+    }
+
+    const formattedResponse = formatLlmResponse(llmResponse, {
+      debug: await getChatDebugMode(database, chatId),
+    });
+    const replyTarget =
+      llmResponse.replyMessageId === undefined
+        ? poll.message_id
+        : llmResponse.replyMessageId;
+    const deliveredThread: DeliveredThread = {
+      chat_id: chatId,
+      thread_id: poll.thread_id,
+      response_id: llmResponse.response_id,
+      agent_id: agent.id,
+      agent_name: agentName,
+    };
+
+    await sendRichMarkdownToChat(
+      database,
+      api,
+      chatId,
+      {
+        ...(poll.topic_id !== null ? { message_thread_id: poll.topic_id } : {}),
+        ...(replyTarget === null
+          ? {}
+          : {
+              reply_parameters: {
+                message_id: replyTarget,
+                allow_sending_without_reply: true,
+              },
+            }),
+      },
+      formattedResponse,
+      undefined,
+      deliveredThread,
+    );
+  } catch (error) {
+    if (error instanceof CreditLimitError) return;
+    logError("Failed to handle poll wake request:", {
+      pollId: poll.poll_id,
+      chatId,
+      error,
+    });
+  } finally {
+    await finalizeCreatedPolls(database, createdPollIds, {
+      threadId: poll.thread_id,
+      agentId: agent.id,
+      agentName,
+      responseId: latestResponseId,
+    });
+  }
 }
 
 function formatGuestResultDescription(richMarkdown: string): string {
@@ -2608,6 +2822,7 @@ async function handleChatRequest(
   let progressUpdates: ReturnType<typeof createProgressUpdates> | undefined;
   let pendingProgress: LlmProgressSegment[] = [];
   const usedTools = new Set<ToolName>();
+  const createdPollIds = new Set<string>();
   const taskAbortController = createTaskAbortController(taskKey);
   const steering = new LlmSteering();
   const activeRequest: ActiveChatRequest = {
@@ -2682,6 +2897,11 @@ async function handleChatRequest(
       : requestedTools;
     const responseInstructions = agent.buildInstructions(chatId, agentName);
     const toolContext = getLlmToolContext(chatId, message);
+    toolContext.conversationThreadId = threadId;
+    toolContext.agentName = agentName;
+    toolContext.onPollCreated = (pollId) => {
+      createdPollIds.add(pollId);
+    };
     const reactions = createMessageReactionTracker(
       ctx.api,
       chatId,
@@ -2846,6 +3066,12 @@ async function handleChatRequest(
     })();
 
     taskAbortController.signal.throwIfAborted();
+    for (const pollId of llmResponse.createdPollIds) {
+      createdPollIds.add(pollId);
+    }
+    if (llmResponse.response_id) {
+      progressResponseId = llmResponse.response_id;
+    }
     if (llmResponse.ignored) {
       await reactions.acknowledge();
       await saveContinuationMessageThread(
@@ -2857,6 +3083,12 @@ async function handleChatRequest(
         agentName,
         llmResponse.response_id,
       );
+      await finalizeCreatedPolls(ctx.database, createdPollIds, {
+        threadId,
+        agentId: agent.id,
+        agentName,
+        responseId: llmResponse.response_id,
+      });
       return;
     }
 
@@ -2902,6 +3134,12 @@ async function handleChatRequest(
     await saveThread(ctx.database, {
       ...deliveredThread,
       message_id: message.message_id,
+    });
+    await finalizeCreatedPolls(ctx.database, createdPollIds, {
+      threadId,
+      agentId: agent.id,
+      agentName,
+      responseId: llmResponse.response_id,
     });
   } catch (error) {
     taskStatus =
@@ -3015,6 +3253,12 @@ async function handleChatRequest(
   } finally {
     steering.close();
     activeRequests.delete(activeRequest);
+    await finalizeCreatedPolls(ctx.database, createdPollIds, {
+      threadId,
+      agentId: activeAgent.id,
+      agentName: activeAgentName,
+      responseId: progressResponseId,
+    });
     for (const messageId of activeRequest.messageIds) {
       await saveContinuationMessageThread(
         ctx,

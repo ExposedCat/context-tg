@@ -79,6 +79,7 @@ import * as danbooruTool from "./llm-tools/danbooru.ts";
 import * as imageTool from "./llm-tools/image.ts";
 import * as imageSearchTool from "./llm-tools/image-search.ts";
 import * as memoTool from "./llm-tools/memos.ts";
+import * as pollTool from "./llm-tools/polls.ts";
 import * as replyTool from "./llm-tools/reply.ts";
 import * as scheduleTool from "./llm-tools/schedule.ts";
 import type {
@@ -142,6 +143,10 @@ const TOOL_DEFINITIONS = {
   cancel_scheduled_message: scheduleTool.cancelScheduledMessageToolDefinition,
   remember: memoTool.saveMemoToolDefinition,
   forget: memoTool.forgetMemoToolDefinition,
+  create_poll: pollTool.createPollToolDefinition,
+  close_poll: pollTool.closePollToolDefinition,
+  get_poll: pollTool.getPollToolDefinition,
+  update_poll_watch: pollTool.updatePollWatchToolDefinition,
 } as const;
 
 export type ToolName =
@@ -171,6 +176,10 @@ const FUNCTION_TOOL_RUNNERS = {
   cancel_scheduled_message: scheduleTool.executeCancelScheduledMessage,
   remember: memoTool.executeSaveMemo,
   forget: memoTool.executeForgetMemo,
+  create_poll: pollTool.executeCreatePoll,
+  close_poll: pollTool.executeClosePoll,
+  get_poll: pollTool.executeGetPoll,
+  update_poll_watch: pollTool.executeUpdatePollWatch,
 } satisfies Record<string, FunctionToolRunner>;
 
 export type LlmProgressSegment = {
@@ -200,6 +209,7 @@ export type LlmRequestOptions = {
   onProgress?: (progress: LlmProgress) => void | Promise<void>;
   onWarning?: (error: unknown) => void | Promise<void>;
   telemetry?: LlmCallTelemetry;
+  suppressRequestMarker?: boolean;
   signal?: AbortSignal;
 };
 
@@ -264,6 +274,7 @@ export type LlmResponse = {
   ignored?: boolean;
   replyMessageId?: number | null;
   generatedImageIds: string[];
+  createdPollIds: string[];
   errors: LlmToolError[];
   web_search: {
     used: boolean;
@@ -348,6 +359,7 @@ type LlmRequestState = {
   receivedResponse: boolean;
   sentImmediateContentFilterWarning: boolean;
   generatedImageIds: string[];
+  createdPollIds: string[];
   errors: LlmToolError[];
   hadToolErrors: boolean;
   toolUsage: LlmToolUsage;
@@ -387,7 +399,21 @@ async function buildMemoryInput(
   return content ? [{ type: "message", role: "developer", content }] : [];
 }
 
+const IGNORE_BATCHABLE_TOOLS = new Set<ToolName>([
+  "stop_pending_threads",
+  "like",
+  "create_poll",
+  "close_poll",
+  "update_poll_watch",
+  "remember",
+  "forget",
+  "schedule_message",
+  "cron_message",
+  "cancel_scheduled_message",
+]);
+
 function createRequestMarker(options: LlmRequestOptions): ResponseInputItem[] {
+  if (options.suppressRequestMarker) return [];
   const messageId = options.context?.messageId;
   return messageId === undefined
     ? []
@@ -1826,6 +1852,10 @@ async function runFunctionToolCall(
     state.generatedImageIds.push(result.generatedImageId);
   }
 
+  if (result.createdPollId) {
+    state.createdPollIds.push(result.createdPollId);
+  }
+
   return {
     toolOutput: createToolOutput(call, result.output, result.inputImages),
   };
@@ -2550,12 +2580,12 @@ async function createLlmResponseWithRetries(
         tools.includes("ignore") &&
         functionCalls.some((call) => call.name === "ignore")
       ) {
-        // Honor reactions and stop requests that were batched with ignore.
+        // Honor side-effect tools that were batched with ignore.
         terminalOutputs = [];
         for (const call of functionCalls) {
           if (
-            (call.name === "stop_pending_threads" || call.name === "like") &&
-            tools.includes(call.name) &&
+            IGNORE_BATCHABLE_TOOLS.has(call.name as ToolName) &&
+            tools.includes(call.name as ToolName) &&
             state.toolBudget.take()
           ) {
             const result = await runFunctionToolCall(
@@ -3036,6 +3066,7 @@ async function requestLlmWithInstructions(
     receivedResponse: false,
     sentImmediateContentFilterWarning: false,
     generatedImageIds: [],
+    createdPollIds: [],
     errors: [],
     hadToolErrors: false,
     toolUsage: {
@@ -3146,6 +3177,7 @@ async function requestLlmWithInstructions(
       ...(state.ignored && { ignored: true }),
       replyMessageId: state.replyMessageId,
       generatedImageIds: state.generatedImageIds,
+      createdPollIds: state.createdPollIds,
       errors: state.errors,
       web_search: {
         used: calledTools.includes("web_search"),

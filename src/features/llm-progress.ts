@@ -143,6 +143,13 @@ const TOOL_PROGRESS_LABELS = {
     "edited calendar events",
     "edited calendar events {count} times",
   ],
+  create_poll: ["created a poll", "created {count} polls"],
+  close_poll: ["closed a poll", "closed {count} polls"],
+  get_poll: ["checked poll results", "checked {count} polls"],
+  update_poll_watch: [
+    "updated poll alerts",
+    "updated poll alerts {count} times",
+  ],
 } satisfies Record<
   Exclude<ToolName, `finance_${string}` | `housik_${string}`>,
   [string, string]

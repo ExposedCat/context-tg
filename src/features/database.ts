@@ -20,6 +20,7 @@ import {
 } from "./llm-models.ts";
 import type { MemosTable } from "./memos.ts";
 import type { MessageJournalTable } from "./message-journal.ts";
+import type { PollsTable, PollVotesTable } from "./polls.ts";
 import type { ChatProactiveResponsesTable } from "./proactive.ts";
 import type { CronMessagesTable, ScheduledMessagesTable } from "./schedules.ts";
 import { StoreDialect } from "./store/dialect.ts";
@@ -64,6 +65,8 @@ export type DatabaseSchema = {
   global_emoji_packs: GlobalEmojiPacksTable;
   memos: MemosTable;
   message_journal: MessageJournalTable;
+  polls: PollsTable;
+  poll_votes: PollVotesTable;
   images: ImagesTable;
   voice_transcriptions: VoiceTranscriptionsTable;
 };

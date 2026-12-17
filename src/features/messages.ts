@@ -28,6 +28,7 @@ import {
   publishMessageRevision,
   rankArchiveMessages,
 } from "./opensearch-messages.ts";
+import { formatTelegramPollSummary } from "./polls.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
 import {
   getImageMimeTypeFromFilename,
@@ -1315,6 +1316,9 @@ function getOtherContent(message: RememberedMessage): string | undefined {
   const type = OTHER_CONTENT_KEYS.find((key) => message[key] !== undefined);
   if (!type) return undefined;
   const value = message[type];
+  if (type === "poll") {
+    return formatTelegramPollSummary(value);
+  }
   const details = isRecord(value) ? value : {};
   const title =
     details.question ??
@@ -2067,7 +2071,7 @@ export function createMessageIndexTransformer(
     }
 
     if (
-      !/^(?:send|editMessage|forwardMessage|stopPoll)/.test(method) ||
+      !/^(?:send|editMessage|forwardMessage)/.test(method) ||
       args.ephemeral_message_parameters !== undefined ||
       args.business_connection_id !== undefined
     )
