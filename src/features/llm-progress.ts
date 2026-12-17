@@ -156,7 +156,6 @@ const HOUSIK_LIST_TOOLS = new Set([
   "housik_update_shopping_item_quantity",
   "housik_toggle_shopping_item",
   "housik_set_shopping_item_portion",
-  "housik_set_shopping_item_choice",
   "housik_delete_shopping_item",
   "housik_save_bring_item",
   "housik_toggle_bring_item",
