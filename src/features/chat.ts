@@ -1316,7 +1316,46 @@ const TOOL_USAGE_EMOJIS: Partial<
   finance_integrations: { id: "5778311685638984859", fallback: "🗂️" },
   finance_rsu: { id: "5897958754267174109", fallback: "🎁" },
   finance_rsu_at: { id: "5897958754267174109", fallback: "🎁" },
+  housik_list_trips: { id: "5994370062708904465", fallback: "🏠" },
+  housik_get_trip: { id: "5994370062708904465", fallback: "🏠" },
+  housik_update_trip_settings: { id: "5994370062708904465", fallback: "🏠" },
+  housik_add_member: { id: "5994370062708904465", fallback: "🏠" },
+  housik_save_tag: { id: "5994370062708904465", fallback: "🏠" },
+  housik_delete_tag: { id: "5994370062708904465", fallback: "🏠" },
+  housik_get_lists: { id: "5877597667231534929", fallback: "🛒" },
+  housik_save_shopping_list: { id: "5877597667231534929", fallback: "🛒" },
+  housik_delete_shopping_list: { id: "5877597667231534929", fallback: "🛒" },
+  housik_save_shopping_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_update_shopping_item_quantity: {
+    id: "5877597667231534929",
+    fallback: "🛒",
+  },
+  housik_toggle_shopping_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_set_shopping_item_choice: {
+    id: "5877597667231534929",
+    fallback: "🛒",
+  },
+  housik_delete_shopping_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_save_bring_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_toggle_bring_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_claim_bring_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_delete_bring_item: { id: "5877597667231534929", fallback: "🛒" },
+  housik_list_receipts: { id: "5967390100357648692", fallback: "🧾" },
+  housik_update_receipt: { id: "5967390100357648692", fallback: "🧾" },
+  housik_delete_receipt: { id: "5967390100357648692", fallback: "🧾" },
+  housik_list_expenses: { id: "5967390100357648692", fallback: "🧾" },
+  housik_save_expense: { id: "5967390100357648692", fallback: "🧾" },
+  housik_delete_expense: { id: "5967390100357648692", fallback: "🧾" },
+  housik_set_expense_choice: { id: "5967390100357648692", fallback: "🧾" },
+  housik_list_payments: { id: "5967390100357648692", fallback: "🧾" },
+  housik_record_payment: { id: "5967390100357648692", fallback: "🧾" },
+  housik_confirm_payment: { id: "5967390100357648692", fallback: "🧾" },
+  housik_undo_payment: { id: "5967390100357648692", fallback: "🧾" },
 };
+const HOUSIK_DEFAULT_EMOJI = {
+  id: "5994370062708904465",
+  fallback: "🏠",
+} as const;
 const ERROR_USAGE_EMOJI = {
   id: "5881702736843511327",
   fallback: "⚠️",
@@ -1337,7 +1376,9 @@ function formatToolUsageMarkdown(
   }
 
   for (const tool of tools) {
-    const emoji = TOOL_USAGE_EMOJIS[tool];
+    const emoji =
+      TOOL_USAGE_EMOJIS[tool] ??
+      (tool.startsWith("housik_") ? HOUSIK_DEFAULT_EMOJI : undefined);
 
     if (!emoji) {
       if (!emojis.includes(`\`${tool}\``)) emojis.push(`\`${tool}\``);

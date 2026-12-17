@@ -143,22 +143,85 @@ const TOOL_PROGRESS_LABELS = {
     "edited calendar events",
     "edited calendar events {count} times",
   ],
-} satisfies Record<Exclude<ToolName, `finance_${string}`>, [string, string]>;
+} satisfies Record<
+  Exclude<ToolName, `finance_${string}` | `housik_${string}`>,
+  [string, string]
+>;
+
+const HOUSIK_LIST_TOOLS = new Set([
+  "housik_get_lists",
+  "housik_save_shopping_list",
+  "housik_delete_shopping_list",
+  "housik_save_shopping_item",
+  "housik_update_shopping_item_quantity",
+  "housik_toggle_shopping_item",
+  "housik_set_shopping_item_choice",
+  "housik_delete_shopping_item",
+  "housik_save_bring_item",
+  "housik_toggle_bring_item",
+  "housik_claim_bring_item",
+  "housik_delete_bring_item",
+]);
+
+const HOUSIK_MONEY_TOOLS = new Set([
+  "housik_list_receipts",
+  "housik_update_receipt",
+  "housik_delete_receipt",
+  "housik_list_expenses",
+  "housik_save_expense",
+  "housik_delete_expense",
+  "housik_set_expense_choice",
+  "housik_list_payments",
+  "housik_record_payment",
+  "housik_confirm_payment",
+  "housik_undo_payment",
+]);
+
+function getProgressToolEntry(tool: ToolName): {
+  key: string;
+  labels: [string, string];
+} {
+  if (tool.startsWith("finance_")) {
+    return {
+      key: "finance",
+      labels: ["read finance report", "read {count} finance reports"],
+    };
+  }
+  if (tool.startsWith("housik_")) {
+    if (HOUSIK_LIST_TOOLS.has(tool)) {
+      return {
+        key: "housik_lists",
+        labels: ["updated trip list", "updated trip lists {count} times"],
+      };
+    }
+    if (HOUSIK_MONEY_TOOLS.has(tool)) {
+      return {
+        key: "housik_money",
+        labels: [
+          "checked trip finances",
+          "checked trip finances {count} times",
+        ],
+      };
+    }
+    return {
+      key: "housik_trip",
+      labels: ["checked trip", "checked trip {count} times"],
+    };
+  }
+  return {
+    key: tool,
+    labels: TOOL_PROGRESS_LABELS[tool as keyof typeof TOOL_PROGRESS_LABELS],
+  };
+}
 
 export function formatProgressToolSummary(tools: readonly ToolName[]): string {
   const counts = new Map<string, { labels: [string, string]; count: number }>();
   for (const tool of tools) {
-    const key = tool.startsWith("finance_") ? "finance" : tool;
+    const { key, labels } = getProgressToolEntry(tool);
     const existing = counts.get(key);
     if (existing) {
       existing.count++;
     } else {
-      const labels = tool.startsWith("finance_")
-        ? (["read finance report", "read {count} finance reports"] as [
-            string,
-            string,
-          ])
-        : TOOL_PROGRESS_LABELS[tool as keyof typeof TOOL_PROGRESS_LABELS];
       counts.set(key, { labels, count: 1 });
     }
   }

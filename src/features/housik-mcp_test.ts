@@ -444,6 +444,19 @@ test("Housik /trips ephemeral toggles, strict user/trip binding, image forwardin
     // Disabling trip cleans up chat_housik_trips.
     await setHousikTripEnabled(database, -100, "trip-alp", 10, false);
     deepStrictEqual(await getEnabledHousikTripIds(database, -100), []);
+
+    // Progress summary formats Housik tools cleanly without crashing.
+    const { formatProgressToolSummary } = await import("./llm-progress.ts");
+    strictEqual(
+      formatProgressToolSummary([
+        "housik_get_trip",
+        "housik_get_lists",
+        "housik_save_shopping_item",
+        "housik_confirm_payment",
+        "housik_future_tool",
+      ]),
+      "Checked trip 2 times, updated trip lists 2 times, checked trip finances",
+    );
   } finally {
     globalThis.fetch = originalFetch;
     setLlmDeploymentName("big", "");
