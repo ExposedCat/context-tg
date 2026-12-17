@@ -123,6 +123,16 @@ export const STORE_TABLES: readonly TableSchema[] = [
     primaryKey: ["chat_id"],
   },
   {
+    name: "chat_housik_trips",
+    columns: [
+      integer("chat_id"),
+      text("trip_id"),
+      integer("enabled_by"),
+      integer("enabled_at"),
+    ],
+    primaryKey: ["chat_id", "trip_id"],
+  },
+  {
     name: "chat_llm_settings",
     columns: [
       integer("chat_id"),

@@ -75,6 +75,12 @@ configure-button = Настроить
 configure-finance-mcp = Finance MCP
 configure-calendar-mcp = Calendar MCP
 command-calendar-description = Подключить Google Календарь к этому чату
+command-trips-description = Выбрать трипы Housik для этого чата
+trips-unavailable = Housik сейчас недоступен. Попробуйте позже.
+trips-not-linked = Сначала войдите в Housik через Telegram, чтобы управлять трипами:
+trips-empty = У вас пока нет трипов в Housik:
+trips-own-only = Откройте /trips, чтобы управлять своими трипами.
+trips-not-found = Этот трип больше недоступен в вашем аккаунте Housik.
 calendar-help-title = Подключение Google Календаря
 calendar-help-share-title = 1. Откройте доступ к календарю
 calendar-help-share = Добавьте этот адрес в настройках доступа календаря с правом «Внесение изменений в мероприятия»:
@@ -136,6 +142,7 @@ help-message =
     Ваш расход и лимиты: /usage
 
     Настроить /calendar чата
+    Настроить /trips чата
     Настроить /emoji
 
 stop-no-task = У вас нет запущенных задач.

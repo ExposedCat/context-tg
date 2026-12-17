@@ -10,6 +10,7 @@ import type {
   CalendarWatchTable,
 } from "./calendar-storage.ts";
 import type { EmojiPacksTable, GlobalEmojiPacksTable } from "./emoji-packs.ts";
+import type { ChatHousikTripTable } from "./housik-mcp.ts";
 import type { ImagesTable } from "./images.ts";
 import type { LlmResponseHistoryTable } from "./llm-chat-responses.ts";
 import {
@@ -43,6 +44,7 @@ export type DatabaseSchema = {
   calendar_watches: CalendarWatchTable;
   chat_calendar_settings: ChatCalendarSettingsTable;
   calendar_challenges: CalendarChallengeTable;
+  chat_housik_trips: ChatHousikTripTable;
   user_settings: UserSettingsTable;
   threads: ThreadsTable;
   guest_response_threads: GuestResponseThreadsTable;

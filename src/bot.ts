@@ -31,6 +31,7 @@ import { createPrivateTopicMiddleware } from "./features/private-topics.ts";
 import { startScheduleDispatcher } from "./features/schedules.ts";
 import { stateComposer } from "./features/state.ts";
 import type { BotTelemetryEvents } from "./features/telemetry.ts";
+import { tripsComposer } from "./features/trips.ts";
 import { voiceTranscriptionComposer } from "./features/voice-transcription.ts";
 import { delay } from "./utils/async.ts";
 
@@ -68,6 +69,11 @@ const BOT_COMMANDS = [
   {
     command: "calendar",
     descriptionKey: "command-calendar-description",
+    is_ephemeral: true,
+  },
+  {
+    command: "trips",
+    descriptionKey: "command-trips-description",
     is_ephemeral: true,
   },
   {
@@ -168,6 +174,7 @@ export function initBot(token: string, database: Database) {
   bot.use(banishComposer);
   bot.use(emojiPacksComposer);
   bot.use(calendarComposer);
+  bot.use(tripsComposer);
   bot.use(stateComposer);
   bot.use(chatComposer);
 

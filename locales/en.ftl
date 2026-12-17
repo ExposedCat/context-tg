@@ -3,6 +3,7 @@ command-emoji-description = Configure emoji packs
 command-settings-description = Change chat and personal settings
 command-banish-description = Disable automatic replies in this topic or chat
 command-calendar-description = Connect a Google calendar to this chat
+command-trips-description = Toggle Housik trips for this chat
 command-packs-description = List emoji packs
 command-tasks-description = Show recent tasks
 command-stop-description = Stop your last task, or reply to stop a thread
@@ -73,6 +74,11 @@ settings-usage-prices =
 configure-button = Configure
 configure-finance-mcp = Finance MCP
 configure-calendar-mcp = Calendar MCP
+trips-unavailable = Housik is currently unavailable. Try again later.
+trips-not-linked = Sign in to Housik with Telegram first to manage your trips:
+trips-empty = You don't have any Housik trips yet:
+trips-own-only = Run /trips to manage your own trips.
+trips-not-found = That trip is no longer available in your Housik account.
 calendar-help-title = Connect Google Calendar
 calendar-help-share-title = 1. Share your calendar
 calendar-help-share = Add this address in the calendar's sharing settings and allow “Make changes to events”:
@@ -134,6 +140,7 @@ help-message =
     See your /usage and limits
 
     Configure chat /calendar
+    Configure chat /trips
     Configure /emoji
 
 stop-no-task = You have no running tasks.

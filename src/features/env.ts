@@ -67,6 +67,11 @@ export const APP_ENV = {
   LLM_MAX_TOOL_CALLS: getPositiveIntegerEnv("LLM_MAX_TOOL_CALLS", 50),
   FINANCE_MCP_URL:
     getOptionalEnv("FINANCE_MCP_URL") ?? "http://127.0.0.1:8000/mcp",
+  HOUSIK_MCP_URL:
+    getOptionalEnv("HOUSIK_MCP_URL") ?? "http://127.0.0.1:4828/mcp",
+  HOUSIK_WEB_URL:
+    getOptionalEnv("HOUSIK_WEB_URL") ??
+    "https://housik.mercat-pumpkinseed.ts.net",
   GOOGLE_CALENDAR_CREDENTIALS: getOptionalEnv("GOOGLE_CALENDAR_CREDENTIALS"),
   KEENABLE_API_KEY: getRequiredEnv("KEENABLE_API_KEY"),
   CLOUDFLARE_ACCOUNT_ID: getRequiredEnv("CLOUDFLARE_ACCOUNT_ID"),

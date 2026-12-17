@@ -11,6 +11,8 @@ services:
       OPENSEARCH_URL: http://opensearch:9200
       SEARXNG_URL: http://searxng:8080
       FINANCE_MCP_URL: ${FINANCE_MCP_URL:-http://eyri_app:8000/mcp}
+      HOUSIK_MCP_URL: ${HOUSIK_MCP_URL:-http://housik:3001/mcp}
+      HOUSIK_WEB_URL: ${HOUSIK_WEB_URL:-https://housik.mercat-pumpkinseed.ts.net}
       TZ: Europe/Prague
     volumes:
       # Source and dependencies are baked into the image; state lives in
@@ -25,6 +27,7 @@ services:
       - message-archive
       - dev-infra
       - finance-mcp
+      - housik-mcp
     restart: unless-stopped
 
   opensearch:
@@ -67,6 +70,9 @@ networks:
     internal: true
   finance-mcp:
     name: ${FINANCE_MCP_NETWORK:-finance-mcp}
+    external: true
+  housik-mcp:
+    name: ${HOUSIK_MCP_NETWORK:-housik-mcp}
     external: true
   dev-infra:
     name: dev-infra
