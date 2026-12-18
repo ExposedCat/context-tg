@@ -21,7 +21,7 @@ for (const [name, value] of Object.entries(TEST_ENV)) {
 const [
   { initDatabase },
   { LLM_DEPLOYMENTS },
-  { applyVoiceTranscription, INAUDIBLE_VOICE_MESSAGE },
+  { applyVoiceTranscription, getTranscriptionUrl, INAUDIBLE_VOICE_MESSAGE },
   {
     rememberTelegramMessage,
     retryInaudibleVoiceMessages,
@@ -345,4 +345,25 @@ test("stored voice retries respect the chat opt-out", async () => {
   } finally {
     await database.destroy();
   }
+});
+
+test("Azure OpenAI v1 base URLs route transcriptions to the deployment endpoint", () => {
+  strictEqual(
+    getTranscriptionUrl(
+      "https://resource.openai.azure.com/openai/v1/",
+      "gpt-transcribe",
+    ),
+    "https://resource.openai.azure.com/openai/deployments/gpt-transcribe/audio/transcriptions?api-version=2025-03-01-preview",
+  );
+  strictEqual(
+    getTranscriptionUrl(
+      "https://resource.services.ai.azure.com/openai/v1",
+      "gpt-transcribe",
+    ),
+    "https://resource.services.ai.azure.com/openai/deployments/gpt-transcribe/audio/transcriptions?api-version=2025-03-01-preview",
+  );
+  strictEqual(
+    getTranscriptionUrl("https://api.openai.com/v1/", "gpt-transcribe"),
+    "https://api.openai.com/v1/audio/transcriptions",
+  );
 });

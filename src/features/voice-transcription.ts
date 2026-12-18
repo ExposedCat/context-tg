@@ -22,6 +22,7 @@ export const INAUDIBLE_VOICE_MESSAGE = "Inaudible voice message";
 // Telegram bots can only download files up to 20 MB.
 const MAX_VOICE_FILE_SIZE = 20 * 1024 * 1024;
 const TRANSCRIPTION_TIMEOUT_MS = 120_000;
+const AZURE_AUDIO_TRANSCRIPTIONS_API_VERSION = "2025-03-01-preview";
 
 export type VoiceTranscriptionsTable = {
   file_unique_id: string;
@@ -102,6 +103,19 @@ async function downloadVoice(
   });
 }
 
+export function getTranscriptionUrl(baseURL: string, model: string): string {
+  const normalized = baseURL.replace(/\/+$/, "");
+  const url = new URL(normalized);
+  if (
+    (url.hostname.endsWith(".openai.azure.com") ||
+      url.hostname.endsWith(".services.ai.azure.com")) &&
+    url.pathname === "/openai/v1"
+  ) {
+    return `${url.origin}/openai/deployments/${encodeURIComponent(model)}/audio/transcriptions?api-version=${AZURE_AUDIO_TRANSCRIPTIONS_API_VERSION}`;
+  }
+  return `${normalized}/audio/transcriptions`;
+}
+
 async function requestTranscription(
   model: string,
   audio: File,
@@ -113,12 +127,9 @@ async function requestTranscription(
       form.append("model", model);
       form.append("file", audio);
       form.append("response_format", "json");
-      const baseURL = (fallback?.baseURL ?? APP_ENV.LLM_BASE_URL).replace(
-        /\/+$/,
-        "",
-      );
+      const baseURL = fallback?.baseURL ?? APP_ENV.LLM_BASE_URL;
       const response = await fetchLlmProvider(
-        `${baseURL}/audio/transcriptions`,
+        getTranscriptionUrl(baseURL, model),
         {
           method: "POST",
           headers: {
