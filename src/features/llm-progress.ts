@@ -150,6 +150,10 @@ const TOOL_PROGRESS_LABELS = {
     "updated poll alerts",
     "updated poll alerts {count} times",
   ],
+  reply_with_voice: [
+    "recorded a voice reply",
+    "recorded {count} voice replies",
+  ],
 } satisfies Record<
   Exclude<ToolName, `finance_${string}` | `housik_${string}`>,
   [string, string]

@@ -44,6 +44,7 @@ export const tools = [
   "close_poll",
   "get_poll",
   "update_poll_watch",
+  "reply_with_voice",
 ] satisfies ToolName[];
 
 export function buildInstructions(

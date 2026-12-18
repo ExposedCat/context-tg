@@ -2145,6 +2145,31 @@ async function storeVoiceTranscript(
   }
 }
 
+export async function rememberSentVoiceTranscript(
+  database: Database,
+  chatId: number,
+  messageId: number,
+  transcript: string,
+  api?: Api,
+): Promise<void> {
+  const clean = transcript.trim();
+  if (!clean) return;
+  const updated = await updateRememberedMessage(
+    database,
+    chatId,
+    messageId,
+    (stored) => ({
+      ...stored,
+      transcript: clean,
+      text: stored.text === "[voice]" ? clean : stored.text,
+    }),
+  );
+  if (updated) {
+    await publishNewMessage(database, chatId, messageId);
+    void queueMessageIndex(database, chatId, messageId, api);
+  }
+}
+
 // Stored voice messages that could not be transcribed get another paid
 // attempt whenever they surface in search results or agent context.
 export async function retryInaudibleVoiceMessages<T extends MessageMetadata>(

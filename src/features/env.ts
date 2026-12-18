@@ -73,6 +73,11 @@ export const APP_ENV = {
     getOptionalEnv("HOUSIK_WEB_URL") ??
     "https://housik.mercat-pumpkinseed.ts.net",
   GOOGLE_CALENDAR_CREDENTIALS: getOptionalEnv("GOOGLE_CALENDAR_CREDENTIALS"),
+  AWS_ACCESS_KEY_ID: getOptionalEnv("AWS_ACCESS_KEY_ID"),
+  AWS_SECRET_ACCESS_KEY: getOptionalEnv("AWS_SECRET_ACCESS_KEY"),
+  AWS_REGION: getOptionalEnv("AWS_REGION") ?? "eu-central-1",
+  POLLY_VOICE: getOptionalEnv("POLLY_VOICE") ?? "Maxim",
+  POLLY_ENGINE: getOptionalEnv("POLLY_ENGINE") ?? "standard",
   KEENABLE_API_KEY: getRequiredEnv("KEENABLE_API_KEY"),
   CLOUDFLARE_ACCOUNT_ID: getRequiredEnv("CLOUDFLARE_ACCOUNT_ID"),
   CLOUDFLARE_API_TOKEN: getRequiredEnv("CLOUDFLARE_API_TOKEN"),

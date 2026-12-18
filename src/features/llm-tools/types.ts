@@ -19,6 +19,7 @@ export type LlmToolContext = {
   likeMessage?: () => Promise<boolean>;
   stopPendingThreads?: () => Promise<number>;
   onPollCreated?: (pollId: string) => void;
+  onDeliveredMessageId?: (messageId: number) => void;
   danbooru?: DanbooruOverrides;
 };
 

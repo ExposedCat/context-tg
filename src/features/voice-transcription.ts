@@ -169,6 +169,26 @@ async function requestTranscription(
   );
 }
 
+export async function cacheVoiceTranscript(
+  database: Database,
+  fileUniqueId: string,
+  text: string,
+): Promise<void> {
+  const clean = text.trim();
+  if (!clean) return;
+  await database
+    .insertInto("voice_transcriptions")
+    .values({
+      file_unique_id: fileUniqueId,
+      text: clean,
+      created_at: new Date().toISOString(),
+    })
+    .onConflict((conflict) =>
+      conflict.column("file_unique_id").doUpdateSet({ text: clean }),
+    )
+    .execute();
+}
+
 async function transcribe(
   database: Database,
   api: Api,
@@ -181,17 +201,7 @@ async function transcribe(
     const text = await requestTranscription(model, audio, signal);
     if (!text) return undefined;
 
-    await database
-      .insertInto("voice_transcriptions")
-      .values({
-        file_unique_id: voice.file_unique_id,
-        text,
-        created_at: new Date().toISOString(),
-      })
-      .onConflict((conflict) =>
-        conflict.column("file_unique_id").doUpdateSet({ text }),
-      )
-      .execute();
+    await cacheVoiceTranscript(database, voice.file_unique_id, text);
     return text;
   } catch (error) {
     logError("Failed to transcribe voice message", {

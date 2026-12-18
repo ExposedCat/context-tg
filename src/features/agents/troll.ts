@@ -30,6 +30,7 @@ export const tools = [
   "stop_pending_threads",
   "like",
   "ignore",
+  "reply_with_voice",
 ] satisfies ToolName[];
 
 export function buildInstructions(

@@ -89,6 +89,7 @@ import type {
   LlmToolContext,
   LlmToolUsage,
 } from "./llm-tools/types.ts";
+import * as voiceTool from "./llm-tools/voice.ts";
 import * as webSearchTool from "./llm-tools/web-search.ts";
 import * as youtubeTool from "./llm-tools/youtube.ts";
 import { listMemos } from "./memos.ts";
@@ -147,6 +148,7 @@ const TOOL_DEFINITIONS = {
   close_poll: pollTool.closePollToolDefinition,
   get_poll: pollTool.getPollToolDefinition,
   update_poll_watch: pollTool.updatePollWatchToolDefinition,
+  reply_with_voice: voiceTool.replyWithVoiceToolDefinition,
 } as const;
 
 export type ToolName =
@@ -180,6 +182,7 @@ const FUNCTION_TOOL_RUNNERS = {
   close_poll: pollTool.executeClosePoll,
   get_poll: pollTool.executeGetPoll,
   update_poll_watch: pollTool.executeUpdatePollWatch,
+  reply_with_voice: voiceTool.executeReplyWithVoice,
 } satisfies Record<string, FunctionToolRunner>;
 
 export type LlmProgressSegment = {
@@ -410,6 +413,7 @@ const IGNORE_BATCHABLE_TOOLS = new Set<ToolName>([
   "schedule_message",
   "cron_message",
   "cancel_scheduled_message",
+  "reply_with_voice",
 ]);
 
 function createRequestMarker(options: LlmRequestOptions): ResponseInputItem[] {

@@ -319,6 +319,7 @@ const PROACTIVE_DISABLED_TOOLS = new Set<ToolName>([
   "create_poll",
   "close_poll",
   "update_poll_watch",
+  "reply_with_voice",
 ]);
 const UNSUPPORTED_CAPTIONED_MEDIA_TYPES = [
   { key: "animation", label: "animation" },
@@ -1922,6 +1923,41 @@ async function finalizeCreatedPolls(
   }
 }
 
+async function linkDeliveredToolMessages(
+  database: Database,
+  chatId: number,
+  messageIds: Set<number>,
+  link: {
+    threadId: number;
+    agentId: AgentDefinition["id"];
+    agentName: string;
+    responseId?: string;
+  },
+): Promise<void> {
+  if (messageIds.size === 0 || !link.responseId) return;
+  const ids = [...messageIds];
+  messageIds.clear();
+  for (const messageId of ids) {
+    if (messageId <= 0) continue;
+    try {
+      await saveThread(database, {
+        chat_id: chatId,
+        message_id: messageId,
+        thread_id: link.threadId,
+        agent_id: link.agentId,
+        agent_name: link.agentName,
+        response_id: link.responseId,
+      });
+    } catch (error) {
+      logError("Failed to link tool-delivered message to thread:", {
+        chatId,
+        messageId,
+        error,
+      });
+    }
+  }
+}
+
 export async function handlePollWakeRequest(
   database: Database,
   api: Api,
@@ -1946,6 +1982,7 @@ export async function handlePollWakeRequest(
   const agent = getAgentById(poll.agent_id) ?? normalAgent;
   const agentName = poll.agent_name ?? agent.name[0];
   const createdPollIds = new Set<string>();
+  const deliveredToolMessageIds = new Set<number>();
   let latestResponseId = poll.response_id ?? undefined;
 
   const toolContext: LlmToolContext = {
@@ -1956,6 +1993,9 @@ export async function handlePollWakeRequest(
     agentName,
     onPollCreated: (pollId) => {
       createdPollIds.add(pollId);
+    },
+    onDeliveredMessageId: (messageId) => {
+      deliveredToolMessageIds.add(messageId);
     },
   };
 
@@ -2001,6 +2041,12 @@ export async function handlePollWakeRequest(
     }
 
     await finalizeCreatedPolls(database, createdPollIds, {
+      threadId: poll.thread_id,
+      agentId: agent.id,
+      agentName,
+      responseId: latestResponseId,
+    });
+    await linkDeliveredToolMessages(database, chatId, deliveredToolMessageIds, {
       threadId: poll.thread_id,
       agentId: agent.id,
       agentName,
@@ -2054,6 +2100,12 @@ export async function handlePollWakeRequest(
     });
   } finally {
     await finalizeCreatedPolls(database, createdPollIds, {
+      threadId: poll.thread_id,
+      agentId: agent.id,
+      agentName,
+      responseId: latestResponseId,
+    });
+    await linkDeliveredToolMessages(database, chatId, deliveredToolMessageIds, {
       threadId: poll.thread_id,
       agentId: agent.id,
       agentName,
@@ -2827,6 +2879,7 @@ async function handleChatRequest(
   let pendingProgress: LlmProgressSegment[] = [];
   const usedTools = new Set<ToolName>();
   const createdPollIds = new Set<string>();
+  const deliveredToolMessageIds = new Set<number>();
   const taskAbortController = createTaskAbortController(taskKey);
   const steering = new LlmSteering();
   const activeRequest: ActiveChatRequest = {
@@ -2905,6 +2958,10 @@ async function handleChatRequest(
     toolContext.agentName = agentName;
     toolContext.onPollCreated = (pollId) => {
       createdPollIds.add(pollId);
+    };
+    toolContext.onDeliveredMessageId = (messageId) => {
+      deliveredToolMessageIds.add(messageId);
+      activeRequest.deliveredMessageIds.add(messageId);
     };
     const reactions = createMessageReactionTracker(
       ctx.api,
@@ -3093,6 +3150,17 @@ async function handleChatRequest(
         agentName,
         responseId: llmResponse.response_id,
       });
+      await linkDeliveredToolMessages(
+        ctx.database,
+        chatId,
+        deliveredToolMessageIds,
+        {
+          threadId,
+          agentId: agent.id,
+          agentName,
+          responseId: llmResponse.response_id,
+        },
+      );
       return;
     }
 
@@ -3145,6 +3213,17 @@ async function handleChatRequest(
       agentName,
       responseId: llmResponse.response_id,
     });
+    await linkDeliveredToolMessages(
+      ctx.database,
+      chatId,
+      deliveredToolMessageIds,
+      {
+        threadId,
+        agentId: agent.id,
+        agentName,
+        responseId: llmResponse.response_id,
+      },
+    );
   } catch (error) {
     taskStatus =
       taskAbortController.signal.aborted || isAbortError(error)
@@ -3263,6 +3342,17 @@ async function handleChatRequest(
       agentName: activeAgentName,
       responseId: progressResponseId,
     });
+    await linkDeliveredToolMessages(
+      ctx.database,
+      chatId,
+      deliveredToolMessageIds,
+      {
+        threadId,
+        agentId: activeAgent.id,
+        agentName: activeAgentName,
+        responseId: progressResponseId,
+      },
+    );
     for (const messageId of activeRequest.messageIds) {
       await saveContinuationMessageThread(
         ctx,
