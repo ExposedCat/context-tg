@@ -582,6 +582,44 @@ test("direct invocations bypass Smart replies while other mentions and forwards 
       quotedForward.includes("    <excerpt>Original &lt;excerpt&gt;</excerpt>"),
     );
     ok(!quotedForward.includes("Full original post"));
+    await receive("laylo, translate this rich quote", chat, true, {
+      reply_to_message: {
+        message_id: 11,
+        chat,
+        date: 1,
+        from: sender,
+        rich_message: {
+          blocks: [{ type: "paragraph", text: "Full rich post" }],
+        },
+      },
+      quote: {
+        text: "",
+        rich_texts: [
+          "Heading",
+          [
+            { type: "bold", text: "Part <1>" },
+            " ",
+            {
+              type: "custom_emoji",
+              custom_emoji_id: "1",
+              alternative_text: "✨",
+            },
+            " ",
+            { type: "mathematical_expression", expression: "x < y" },
+          ],
+        ],
+      },
+    });
+    const richQuotedReply = requests[0].input.find(({ content }) =>
+      content.includes('<in_reply_to_message id="11"'),
+    )?.content;
+    ok(richQuotedReply);
+    ok(
+      richQuotedReply.includes(
+        "    <excerpt>Heading\nPart &lt;1&gt; ✨ x &lt; y</excerpt>",
+      ),
+    );
+    ok(!richQuotedReply.includes("Full rich post"));
     const topicChat = { ...chat, id: -304 };
     await persistChatRouterEnabled(database, topicChat.id, true);
     shouldRespond = false;

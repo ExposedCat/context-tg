@@ -35,10 +35,12 @@ const [
   },
   { initDatabase },
   { saveImageFileId },
+  { getQuoteText },
 ] = await Promise.all([
   import("./chat.ts"),
   import("./database.ts"),
   import("./images.ts"),
+  import("./telegram-message-content.ts"),
 ]);
 
 test("raw model newlines survive chat delivery and Telegram HTTP serialization", async () => {
@@ -2775,6 +2777,51 @@ test("user input cap counts only the current message and its immediate reply", (
       quote: { text: digits(5000) },
     }),
   );
+  ok(
+    getUserInputLimitError({
+      message_id: 2,
+      text: "Hi",
+      quote: {
+        text: "",
+        rich_texts: [{ type: "bold", text: digits(5000) }],
+      },
+    }),
+  );
+  strictEqual(
+    getQuoteText({
+      text: "Plain fallback",
+      rich_texts: [
+        "Heading",
+        [
+          {
+            type: "bold",
+            text: ["See ", { type: "italic", text: "this" }],
+          },
+          " ",
+          {
+            type: "custom_emoji",
+            custom_emoji_id: "1",
+            alternative_text: "🔥",
+          },
+          " ",
+          { type: "mathematical_expression", expression: "x < 5" },
+        ],
+      ],
+    }),
+    "Heading\nSee this 🔥 x < 5",
+  );
+  strictEqual(
+    getQuoteText({ text: "Plain fallback", rich_texts: [] }),
+    "Plain fallback",
+  );
+  strictEqual(
+    getQuoteText({
+      text: "Plain fallback",
+      rich_texts: [{ type: "bold", text: "   " }],
+    }),
+    "Plain fallback",
+  );
+  strictEqual(getQuoteText({ text: "   ", rich_texts: [] }), undefined);
   ok(
     getUserInputLimitError({
       message_id: 2,

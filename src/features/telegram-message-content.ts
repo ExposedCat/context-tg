@@ -19,6 +19,11 @@ export type TelegramRichMessage = {
   html?: string;
 };
 
+export type TelegramTextQuote = {
+  text: string;
+  rich_texts?: unknown[];
+};
+
 export type TelegramImageAttachment = {
   fileId: string;
   mimeType?: string;
@@ -149,6 +154,21 @@ export function getRichMessageText(
   }
 
   return richMessage.markdown ?? richMessage.html;
+}
+
+export function getQuoteText(
+  quote: TelegramTextQuote | undefined,
+): string | undefined {
+  if (!quote) {
+    return undefined;
+  }
+
+  return (
+    (Array.isArray(quote.rich_texts)
+      ? joinTextParts(quote.rich_texts.map(getRichTextText), "\n")
+      : undefined) ??
+    (quote.text.trim() || undefined)
+  );
 }
 
 export function getLargestPhoto(

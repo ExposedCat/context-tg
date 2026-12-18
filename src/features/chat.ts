@@ -128,6 +128,7 @@ import {
 } from "./telegram.ts";
 import {
   getMessageImageAttachments,
+  getQuoteText,
   getRichMessageText,
   isRecord,
   joinTextParts,
@@ -135,6 +136,7 @@ import {
   type TelegramDocument,
   type TelegramImageAttachment,
   type TelegramRichMessage,
+  type TelegramTextQuote,
 } from "./telegram-message-content.ts";
 import { createLlmCallTelemetry } from "./telemetry.ts";
 import { countTextTokens } from "./text-tokens.ts";
@@ -200,9 +202,7 @@ type TextMessage = LlmContextMessage & {
   message_thread_id?: number;
   is_topic_message?: boolean;
   forum_topic_created?: unknown;
-  quote?: {
-    text: string;
-  };
+  quote?: TelegramTextQuote;
   reply_to_message?: TextMessage;
   external_reply?: LlmContextMessage;
 };
@@ -218,9 +218,7 @@ type ProactiveTriggerMessage = {
   from?: TelegramUser;
   sender_chat?: TelegramChat;
   origin?: MessageOrigin;
-  quote?: {
-    text: string;
-  };
+  quote?: TelegramTextQuote;
   sticker?: TelegramSticker;
   reply_to_message?: {
     message_id: number;
@@ -349,7 +347,7 @@ export function getUserInputLimitError(
     item?.text ?? item?.caption ?? getRichMessageText(item?.rich_message) ?? "";
   const tokens =
     countTextTokens(rawText(message)) +
-    countTextTokens(rawText(reply) || message.quote?.text || "");
+    countTextTokens(rawText(reply) || getQuoteText(message.quote) || "");
   return tokens > APP_ENV.LLM_MAX_USER_INPUT_TOKENS
     ? `Your message and the message you replied to exceed the ${APP_ENV.LLM_MAX_USER_INPUT_TOKENS.toLocaleString("en-US")}-token input limit. Please shorten the message or quoted text.`
     : undefined;
@@ -656,7 +654,7 @@ function getActualReply(message: TextMessage): TextMessage | undefined {
 }
 
 function getQuoteReplyContextText(message: TextMessage): string | undefined {
-  const quote = message.quote?.text.trim();
+  const quote = getQuoteText(message.quote);
 
   return quote && !startsWithCommandPrefix(quote) ? quote : undefined;
 }
