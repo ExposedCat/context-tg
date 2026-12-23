@@ -9,8 +9,10 @@ export type PhotoSize = {
 
 export type TelegramDocument = {
   file_id: string;
+  file_unique_id?: string;
   file_name?: string;
   mime_type?: string;
+  file_size?: number;
 };
 
 export type TelegramRichMessage = {
@@ -30,9 +32,17 @@ export type TelegramImageAttachment = {
   mediaType: SavedImageMediaType;
 };
 
+export type TelegramPdfAttachment = {
+  fileId: string;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+};
+
 type TelegramImageMessage = {
   photo?: PhotoSize[];
   document?: TelegramDocument;
+  animation?: unknown;
   rich_message?: TelegramRichMessage;
 };
 
@@ -209,6 +219,101 @@ function isImageDocument(document: TelegramDocument): boolean {
     document.mime_type?.startsWith("image/") === true ||
     getImageMimeTypeFromFilename(document.file_name) !== undefined
   );
+}
+
+export function isPdfDocument(document: {
+  mime_type?: string;
+  file_name?: string;
+}): boolean {
+  const mimeType = document.mime_type?.split(";")[0].trim().toLocaleLowerCase();
+  if (mimeType === "application/pdf") {
+    return true;
+  }
+  if (
+    mimeType &&
+    mimeType !== "application/octet-stream" &&
+    mimeType !== "binary/octet-stream"
+  ) {
+    return false;
+  }
+  return (
+    document.file_name?.trim().toLocaleLowerCase().endsWith(".pdf") === true
+  );
+}
+
+function getRichBlocksPdfAttachments(
+  blocks: unknown[],
+): TelegramPdfAttachment[] {
+  return blocks.flatMap((block): TelegramPdfAttachment[] => {
+    if (!isRecord(block)) {
+      return [];
+    }
+
+    const attachments: TelegramPdfAttachment[] = [];
+    if (
+      block.type === "document" &&
+      isRecord(block.document) &&
+      typeof block.document.file_id === "string"
+    ) {
+      attachments.push(
+        ...getMessagePdfAttachments({
+          document: {
+            file_id: block.document.file_id,
+            mime_type:
+              typeof block.document.mime_type === "string"
+                ? block.document.mime_type
+                : undefined,
+            file_name:
+              typeof block.document.file_name === "string"
+                ? block.document.file_name
+                : undefined,
+            file_size:
+              typeof block.document.file_size === "number"
+                ? block.document.file_size
+                : undefined,
+          },
+        }),
+      );
+    }
+    if (Array.isArray(block.blocks)) {
+      attachments.push(...getRichBlocksPdfAttachments(block.blocks));
+    }
+    if (Array.isArray(block.items)) {
+      attachments.push(...getRichBlocksPdfAttachments(block.items));
+    }
+    return attachments;
+  });
+}
+
+export function getMessagePdfAttachments(
+  message: TelegramImageMessage | undefined,
+): TelegramPdfAttachment[] {
+  if (!message) {
+    return [];
+  }
+
+  const attachments: TelegramPdfAttachment[] = [];
+
+  if (
+    message.document &&
+    !message.animation &&
+    isPdfDocument(message.document)
+  ) {
+    attachments.push({
+      fileId: message.document.file_id,
+      fileName: message.document.file_name,
+      mimeType: message.document.mime_type ?? "application/pdf",
+      fileSize: message.document.file_size,
+    });
+  }
+
+  if (Array.isArray(message.rich_message?.blocks)) {
+    attachments.push(
+      ...getRichBlocksPdfAttachments(message.rich_message.blocks),
+    );
+  }
+
+  return attachments;
 }
 
 function getRichBlocksImageAttachments(

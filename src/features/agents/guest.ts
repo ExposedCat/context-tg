@@ -18,6 +18,7 @@ export const tools = [
   "search_danbooru",
   "search_danbooru_tags",
   "read_image",
+  "read_pdf",
   "read_youtube_video",
   "generate_image",
 ] satisfies ToolName[];

@@ -20,6 +20,7 @@ const TOOL_PROGRESS_LABELS = {
     "looked up Danbooru tags {count} times",
   ],
   read_image: ["read image", "read {count} images"],
+  read_pdf: ["read PDF", "read {count} PDFs"],
   search_chat: ["searched chat", "searched chat {count} times"],
   get_message_context: [
     "read message context",

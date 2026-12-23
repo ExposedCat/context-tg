@@ -99,6 +99,7 @@ import {
   rememberTelegramMessage,
   retryInaudibleVoiceMessages,
 } from "./messages.ts";
+import { formatPdfReference, savePdfFileId } from "./pdfs.ts";
 import {
   formatLivePollContextXml,
   linkPollsToThread,
@@ -128,6 +129,7 @@ import {
 } from "./telegram.ts";
 import {
   getMessageImageAttachments,
+  getMessagePdfAttachments,
   getQuoteText,
   getRichMessageText,
   isRecord,
@@ -401,7 +403,11 @@ function getStickerMarker(
 function getUnsupportedCaptionedMediaLabel(
   message: LlmContextMessage,
 ): string | undefined {
-  if (hasImageAttachments(message) || isTranscribedVoiceMessage(message)) {
+  if (
+    hasImageAttachments(message) ||
+    hasPdfAttachments(message) ||
+    isTranscribedVoiceMessage(message)
+  ) {
     return undefined;
   }
 
@@ -512,12 +518,45 @@ async function getMessageImageMarkdown(
   return joinTextParts(markdown, "\n");
 }
 
-async function getMessagesImageMarkdown(
+async function getMessagePdfReferences(
   database: Database,
+  chatId: number | undefined,
+  message: LlmContextMessage | undefined,
+): Promise<string | undefined> {
+  const references = await Promise.all(
+    getMessagePdfAttachments(message).map(async (attachment) => {
+      const pdf = await savePdfFileId(database, attachment.fileId, {
+        chatId,
+        fileName: attachment.fileName,
+        fileSize: attachment.fileSize,
+      });
+      return formatPdfReference(pdf);
+    }),
+  );
+  return joinTextParts(references, "\n");
+}
+
+async function getMessageAttachmentMarkdown(
+  database: Database,
+  chatId: number | undefined,
+  message: LlmContextMessage | undefined,
+): Promise<string | undefined> {
+  const [imageMarkdown, pdfReferences] = await Promise.all([
+    getMessageImageMarkdown(database, message),
+    getMessagePdfReferences(database, chatId, message),
+  ]);
+  return joinTextParts([imageMarkdown, pdfReferences], "\n");
+}
+
+async function getMessagesAttachmentMarkdown(
+  database: Database,
+  chatId: number | undefined,
   messages: LlmContextMessage[],
 ): Promise<string | undefined> {
   const markdown = await Promise.all(
-    messages.map((message) => getMessageImageMarkdown(database, message)),
+    messages.map((message) =>
+      getMessageAttachmentMarkdown(database, chatId, message),
+    ),
   );
 
   return joinTextParts(markdown, "\n");
@@ -525,6 +564,16 @@ async function getMessagesImageMarkdown(
 
 function hasImageAttachments(message: LlmContextMessage | undefined): boolean {
   return getMessageImageAttachments(message).length > 0;
+}
+
+function hasPdfAttachments(message: LlmContextMessage | undefined): boolean {
+  return getMessagePdfAttachments(message).length > 0;
+}
+
+function hasReadableAttachments(
+  message: LlmContextMessage | undefined,
+): boolean {
+  return hasImageAttachments(message) || hasPdfAttachments(message);
 }
 
 export function getMessagesImageAttachments(
@@ -535,6 +584,18 @@ export function getMessagesImageAttachments(
 
 function hasMessagesImageAttachments(messages: LlmContextMessage[]): boolean {
   return getMessagesImageAttachments(messages).length > 0;
+}
+
+function hasMessagesPdfAttachments(messages: LlmContextMessage[]): boolean {
+  return messages.some(hasPdfAttachments);
+}
+
+function hasMessagesReadableAttachments(
+  messages: LlmContextMessage[],
+): boolean {
+  return (
+    hasMessagesImageAttachments(messages) || hasMessagesPdfAttachments(messages)
+  );
 }
 
 async function collectMediaGroupMessages(
@@ -556,7 +617,7 @@ function selectGuestMediaGroupMessage(
 ): TextMessage | undefined {
   return (
     messages.find((message) => getMessageText(message)?.trim()) ??
-    messages.find(hasImageAttachments)
+    messages.find(hasReadableAttachments)
   );
 }
 
@@ -567,7 +628,7 @@ function selectNormalMediaGroupMessage(
   privateChat: boolean,
   routerEnabled = false,
 ): TextMessage | undefined {
-  const groupHasImages = hasMessagesImageAttachments(messages);
+  const groupHasReadableMedia = hasMessagesReadableAttachments(messages);
   const normalMessage = messages.find((message) => {
     const text = getMessageText(message);
     const reply = getActualReply(message);
@@ -575,7 +636,7 @@ function selectNormalMediaGroupMessage(
     const directReply = isDirectReplyToBot(reply, botId);
     return (
       (Boolean(text?.trim()) ||
-        ((directReply || privateChat) && groupHasImages)) &&
+        ((directReply || privateChat) && groupHasReadableMedia)) &&
       !startsWithCommandPrefix(text) &&
       (addressed || directReply || privateChat)
     );
@@ -757,11 +818,12 @@ async function formatRegularLlmMessage(
   message: LlmContextMessage | undefined,
   text?: string,
   replyToMessageId?: number,
+  chatId?: number,
 ): Promise<string | undefined> {
   const content = getLlmMessageContent(
     message,
     text,
-    await getMessageImageMarkdown(database, message),
+    await getMessageAttachmentMarkdown(database, chatId, message),
   );
 
   if (!content) {
@@ -791,7 +853,11 @@ async function formatCurrentLlmMessage(
     getLlmMessageContent(
       message,
       text,
-      await getMessagesImageMarkdown(database, imageMessages),
+      await getMessagesAttachmentMarkdown(
+        database,
+        message.chat?.id,
+        imageMessages,
+      ),
     ) ?? text;
   return formatPromptMessageXml(
     getMessageXmlAttributes(message, "User"),
@@ -871,12 +937,13 @@ async function buildReplyRequestMessages(
       )
     : chain;
   const deliveredReplyText =
-    replyContext && (!quoteText || hasImageAttachments(replyContext))
+    replyContext && (!quoteText || hasReadableAttachments(replyContext))
       ? await formatRegularLlmMessage(
           database,
           replyContext,
           quoteText ? "" : undefined,
           storedReply?.reply_to_message_id,
+          message.chat?.id,
         )
       : undefined;
   const replyMessageText =
@@ -1282,6 +1349,7 @@ const TOOL_USAGE_EMOJIS: Partial<
   search_danbooru: { id: "5764747792371160364", fallback: "🖼" },
   search_danbooru_tags: { id: "5764747792371160364", fallback: "🖼" },
   read_image: { id: "5775949822993371030", fallback: "🖼" },
+  read_pdf: { id: "5960551395730919906", fallback: "📄" },
   search_chat: { id: "5874960879434338403", fallback: "🔎" },
   get_message_context: { id: "5886330010054168711", fallback: "💬" },
   read_last_messages: { id: "5891169510483823323", fallback: "💬" },
@@ -2610,7 +2678,7 @@ async function trySteerChatRequest(
 ): Promise<boolean> {
   if (
     startsWithCommandPrefix(text) ||
-    (!text.trim() && !hasMessagesImageAttachments(imageMessages))
+    (!text.trim() && !hasMessagesReadableAttachments(imageMessages))
   )
     return false;
   const target = getSteeringTarget(ctx, message);
@@ -4048,7 +4116,7 @@ chatComposer.on("guest_message", async (ctx, next) => {
   }
 
   if (
-    (!text?.trim() && !hasMessagesImageAttachments(mediaGroupMessages)) ||
+    (!text?.trim() && !hasMessagesReadableAttachments(mediaGroupMessages)) ||
     startsWithCommandPrefix(text)
   ) {
     await next();
@@ -4102,7 +4170,7 @@ chatComposer.on("message", async (ctx, next) => {
         (candidate) =>
           !startsWithCommandPrefix(getMessageText(candidate)) &&
           (Boolean(getMessageText(candidate)?.trim()) ||
-            hasMessagesImageAttachments(mediaGroupMessages)) &&
+            hasMessagesReadableAttachments(mediaGroupMessages)) &&
           getSteeringTarget(ctx, candidate),
       ) ??
       selectNormalMediaGroupMessage(
@@ -4170,7 +4238,7 @@ chatComposer.on("message", async (ctx, next) => {
     (!text?.trim() &&
       !smartForward &&
       !(
-        hasMessagesImageAttachments(mediaGroupMessages) &&
+        hasMessagesReadableAttachments(mediaGroupMessages) &&
         (isDirectBotReply || privateChat)
       )) ||
     (!linkedBotPost && startsWithCommandPrefix(text)) ||

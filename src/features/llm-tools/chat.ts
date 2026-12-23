@@ -17,6 +17,8 @@ import {
   waitForMessageIndexes,
 } from "../messages.ts";
 import { ARCHIVE_MEDIA_TYPES } from "../opensearch-messages.ts";
+import { formatPdfReference, savePdfFileId } from "../pdfs.ts";
+import { isPdfDocument } from "../telegram-message-content.ts";
 import { toVoiceTranscriptionCharge } from "../voice-transcription.ts";
 import type { FunctionToolRunner, LlmToolContext } from "./types.ts";
 import {
@@ -76,7 +78,7 @@ export const searchChatToolDefinition = {
   type: "function",
   name: "search_chat",
   description:
-    "Find remembered Telegram messages, including the bot's replies, by hybrid semantic (EmbeddingGemma 2) and bilingual lexical search. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass exact IDs to read_image (in parallel) to inspect multiple top visual candidates—including captionless photos—before answering. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
+    "Find remembered Telegram messages, including the bot's replies, by hybrid semantic (EmbeddingGemma 2) and bilingual lexical search. Returns matching messages with nearby messages and their reply parent when available. Photos and image documents appear as reusable tg://photo or tg://document Markdown. Pass exact IDs to read_image (in parallel) to inspect multiple top visual candidates—including captionless photos—before answering. PDF documents include pdf_... IDs readable via read_pdf. Album messages share media_group_id. Other attachments are labeled with their type and filename when available.",
   parameters: {
     type: "object",
     properties: {
@@ -286,6 +288,51 @@ async function retryVoiceMessages<T extends MessageMetadata>(
   );
 }
 
+async function enrichLegacyPdfMedia<T extends MessageMetadata>(
+  messages: T[],
+  options: ToolOptions,
+): Promise<T[]> {
+  const database = options?.database;
+  if (!database) return messages;
+
+  return await Promise.all(
+    messages.map(async (message) => {
+      if (!message.media?.length) return message;
+      let changed = false;
+      const media = await Promise.all(
+        message.media.map(async (item) => {
+          if (
+            item.reference ||
+            item.type !== "document" ||
+            !item.file_id ||
+            !isPdfDocument({ mime_type: item.mime_type, file_name: item.name })
+          ) {
+            return item;
+          }
+          const pdf = await savePdfFileId(database, item.file_id, {
+            chatId: message.chat_id,
+            fileName: item.name,
+            fileSize: item.size,
+          });
+          changed = true;
+          return { ...item, reference: formatPdfReference(pdf) };
+        }),
+      );
+      return changed ? { ...message, media } : message;
+    }),
+  );
+}
+
+async function prepareMessagesForTool<T extends MessageMetadata>(
+  messages: T[],
+  options: ToolOptions,
+): Promise<T[]> {
+  return await enrichLegacyPdfMedia(
+    await retryVoiceMessages(messages, options),
+    options,
+  );
+}
+
 function formatMessagesJson(
   messages: readonly MessageMetadata[] | readonly MessageSearchResult[],
 ): string {
@@ -444,7 +491,7 @@ export const executeSearchChat: FunctionToolRunner = async (
   const windows = await Promise.all(
     results.map(async (window) => ({
       ...window,
-      messages: await retryVoiceMessages(window.messages, options),
+      messages: await prepareMessagesForTool(window.messages, options),
     })),
   );
 
@@ -484,7 +531,7 @@ export const executeGetMessageContext: FunctionToolRunner = async (
   return formatMessageContextJson(
     messageId,
     radius,
-    await retryVoiceMessages(messages, options),
+    await prepareMessagesForTool(messages, options),
   );
 };
 
@@ -509,5 +556,5 @@ export const executeReadLastMessages: FunctionToolRunner = async (
     threadId: getTargetThreadId(args?.target, context),
   });
 
-  return formatMessagesJson(await retryVoiceMessages(messages, options));
+  return formatMessagesJson(await prepareMessagesForTool(messages, options));
 };

@@ -79,6 +79,7 @@ import * as danbooruTool from "./llm-tools/danbooru.ts";
 import * as imageTool from "./llm-tools/image.ts";
 import * as imageSearchTool from "./llm-tools/image-search.ts";
 import * as memoTool from "./llm-tools/memos.ts";
+import * as pdfTool from "./llm-tools/pdf.ts";
 import * as pollTool from "./llm-tools/polls.ts";
 import * as replyTool from "./llm-tools/reply.ts";
 import * as scheduleTool from "./llm-tools/schedule.ts";
@@ -123,6 +124,7 @@ const TOOL_DEFINITIONS = {
   search_danbooru: danbooruTool.toolDefinition,
   search_danbooru_tags: danbooruTool.tagsToolDefinition,
   read_image: imageSearchTool.readImageToolDefinition,
+  read_pdf: pdfTool.readPdfToolDefinition,
   search_chat: searchChatToolDefinition,
   get_message_context: getMessageContextToolDefinition,
   read_last_messages: readLastMessagesToolDefinition,
@@ -164,6 +166,7 @@ const FUNCTION_TOOL_RUNNERS = {
   search_danbooru: danbooruTool.execute,
   search_danbooru_tags: danbooruTool.executeTags,
   read_image: imageSearchTool.executeReadImage,
+  read_pdf: pdfTool.executeReadPdf,
   search_chat: executeSearchChat,
   stop_pending_threads: executeStopPendingThreads,
   like: executeLike,

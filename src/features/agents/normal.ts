@@ -25,6 +25,7 @@ export const tools = [
   "search_danbooru",
   "search_danbooru_tags",
   "read_image",
+  "read_pdf",
   "search_chat",
   "get_message_context",
   "read_last_messages",

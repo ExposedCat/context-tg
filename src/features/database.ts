@@ -20,6 +20,7 @@ import {
 } from "./llm-models.ts";
 import type { MemosTable } from "./memos.ts";
 import type { MessageJournalTable } from "./message-journal.ts";
+import type { PdfsTable } from "./pdfs.ts";
 import type { PollsTable, PollVotesTable } from "./polls.ts";
 import type { ChatProactiveResponsesTable } from "./proactive.ts";
 import type { CronMessagesTable, ScheduledMessagesTable } from "./schedules.ts";
@@ -68,6 +69,7 @@ export type DatabaseSchema = {
   polls: PollsTable;
   poll_votes: PollVotesTable;
   images: ImagesTable;
+  pdfs: PdfsTable;
   voice_transcriptions: VoiceTranscriptionsTable;
 };
 

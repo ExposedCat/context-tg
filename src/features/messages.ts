@@ -28,12 +28,14 @@ import {
   publishMessageRevision,
   rankArchiveMessages,
 } from "./opensearch-messages.ts";
+import { formatPdfReference, savePdfFileId } from "./pdfs.ts";
 import { formatTelegramPollSummary } from "./polls.ts";
 import { getMessageTopicId, isImplicitTopicReply } from "./telegram.ts";
 import {
   getImageMimeTypeFromFilename,
   getLargestPhoto,
   getMessageImageAttachments,
+  getMessagePdfAttachments,
   getRichMessageText,
   isRecord,
   type PhotoSize,
@@ -1336,10 +1338,12 @@ export async function formatRememberedMessageContent(
   database: Database,
   message: RememberedMessage,
   media = getMessageMedia(message),
-  imageMarkdown?: ReadonlyMap<string, string>,
+  mediaReferences?: ReadonlyMap<string, string>,
+  chatId?: number,
 ): Promise<string> {
   const references =
-    imageMarkdown ?? (await getRememberedImageReferences(database, message));
+    mediaReferences ??
+    (await getRememberedMediaReferences(database, message, chatId));
   const parts = [
     ...media.map(
       (attachment) =>
@@ -1352,12 +1356,13 @@ export async function formatRememberedMessageContent(
   return parts.join("\n") || "[Telegram message]";
 }
 
-async function getRememberedImageReferences(
+async function getRememberedMediaReferences(
   database: Database,
   message: RememberedMessage,
+  chatId?: number,
 ) {
-  return new Map(
-    await Promise.all(
+  const [imageEntries, pdfEntries] = await Promise.all([
+    Promise.all(
       getMessageImageAttachments(message).map(async ({ fileId, mediaType }) => {
         const image = await saveImageFileId(database, fileId, mediaType);
         return [
@@ -1366,7 +1371,18 @@ async function getRememberedImageReferences(
         ] as const;
       }),
     ),
-  );
+    Promise.all(
+      getMessagePdfAttachments(message).map(async (attachment) => {
+        const pdf = await savePdfFileId(database, attachment.fileId, {
+          chatId,
+          fileName: attachment.fileName,
+          fileSize: attachment.fileSize,
+        });
+        return [attachment.fileId, formatPdfReference(pdf)] as const;
+      }),
+    ),
+  ]);
+  return new Map([...imageEntries, ...pdfEntries]);
 }
 
 function getMessageSender(message: RememberedMessage): Sender | undefined {
@@ -1397,9 +1413,13 @@ async function buildMessageMetadata(
   sentByAgent: boolean,
 ): Promise<MessageMetadata> {
   const sender = getMessageSender(message);
-  const images = await getRememberedImageReferences(database, message);
+  const references = await getRememberedMediaReferences(
+    database,
+    message,
+    chatId,
+  );
   const media = getMessageMedia(message).map((attachment) => {
-    const reference = attachment.file_id && images.get(attachment.file_id);
+    const reference = attachment.file_id && references.get(attachment.file_id);
     return reference ? { ...attachment, reference } : attachment;
   });
   const isVoice = isTranscribedVoiceMessage(message);
@@ -1407,7 +1427,8 @@ async function buildMessageMetadata(
     database,
     message,
     isVoice ? media.filter(({ type }) => type !== "voice") : media,
-    images,
+    references,
+    chatId,
   );
   const forwardedFromName = getForwardedFromName(message);
   const threadId = getMessageThreadId(message);

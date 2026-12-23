@@ -255,6 +255,18 @@ export const STORE_TABLES: readonly TableSchema[] = [
     primaryKey: ["id"],
   },
   {
+    name: "pdfs",
+    columns: [
+      text("id"),
+      text("file_id"),
+      integer("chat_id", { nullable: true }),
+      text("file_name", { nullable: true }),
+      integer("file_size", { nullable: true }),
+      text("created_at"),
+    ],
+    primaryKey: ["id"],
+  },
+  {
     name: "llm_chat_responses",
     columns: [
       text("response_id"),
