@@ -59,6 +59,8 @@ function buildMultiPagePdf(options: {
     lines?: string[];
     mediaBox?: [number, number, number, number];
     image?: boolean;
+    noisyImage?: { width: number; height: number };
+    formFields?: Array<{ name: string; value: string }>;
   }>;
   title?: string;
   author?: string;
@@ -77,12 +79,29 @@ function buildMultiPagePdf(options: {
   addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
 
   const pageIds: number[] = [];
+  const allWidgetIds: number[] = [];
   for (const page of options.pages) {
     const [x0, y0, x1, y1] = page.mediaBox ?? [0, 0, 612, 792];
     const commands: string[] = [];
     let imageObjId: number | undefined;
 
-    if (page.image) {
+    if (page.noisyImage) {
+      const { width, height } = page.noisyImage;
+      const pixelBytes = new Uint8Array(width * height * 3);
+      let state = 0x12345678;
+      for (let index = 0; index < pixelBytes.length; index++) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        pixelBytes[index] = state >>> 24;
+      }
+      let raw = "";
+      for (let index = 0; index < pixelBytes.length; index++) {
+        raw += String.fromCharCode(pixelBytes[index]);
+      }
+      imageObjId = addObj(
+        `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${raw.length} >>\nstream\n${raw}\nendstream`,
+      );
+      commands.push(`q ${x1 - x0} 0 0 ${y1 - y0} 0 0 cm /Im0 Do Q`);
+    } else if (page.image) {
       const imgData = "\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xFF\xFF\x00";
       imageObjId = addObj(
         `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${imgData.length} >>\nstream\n${imgData}\nendstream`,
@@ -107,8 +126,24 @@ function buildMultiPagePdf(options: {
     const resources = imageObjId
       ? `<< /Font << /F1 3 0 R >> /XObject << /Im0 ${imageObjId} 0 R >> >>`
       : "<< /Font << /F1 3 0 R >> >>";
+    const pageWidgetIds: number[] = [];
+    if (page.formFields?.length) {
+      let fieldY = 660;
+      for (const field of page.formFields) {
+        const widgetId = addObj(
+          `<< /Type /Annot /Subtype /Widget /FT /Tx /T (${escapePdfLiteral(field.name)}) /V (${escapePdfLiteral(field.value)}) /Rect [150 ${fieldY} 420 ${fieldY + 24}] /DA (/Helv 12 Tf 0 g) >>`,
+        );
+        pageWidgetIds.push(widgetId);
+        allWidgetIds.push(widgetId);
+        fieldY -= 32;
+      }
+    }
+    const annotsEntry =
+      pageWidgetIds.length > 0
+        ? ` /Annots [${pageWidgetIds.map((id) => `${id} 0 R`).join(" ")}]`
+        : "";
     const pageId = addObj(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [${x0} ${y0} ${x1} ${y1}] /Contents ${contentId} 0 R /Resources ${resources} >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [${x0} ${y0} ${x1} ${y1}] /Contents ${contentId} 0 R /Resources ${resources}${annotsEntry} >>`,
     );
     pageIds.push(pageId);
   }
@@ -143,9 +178,13 @@ function buildMultiPagePdf(options: {
     infoId = addObj(`<< ${fields.join(" ")} >>`);
   }
 
+  const acroFormEntry =
+    allWidgetIds.length > 0
+      ? ` /AcroForm << /Fields [${allWidgetIds.map((id) => `${id} 0 R`).join(" ")}] /NeedAppearances true >>`
+      : "";
   objects[0] = `<< /Type /Catalog /Pages 2 0 R${
     outlineRootId ? ` /Outlines ${outlineRootId} 0 R` : ""
-  }${openAction} >>`;
+  }${acroFormEntry}${openAction} >>`;
   objects[1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
 
   let pdf = "%PDF-1.4\n";
@@ -460,6 +499,64 @@ test("readPdfBytesSafely auto-renders scanned pages and clamps pathological Medi
   strictEqual(textOnlyResult.rendered_pages.length, 0);
   match(textOnlyResult.note ?? "", /mode="images"/);
 }, 15_000);
+
+test("readPdfBytesSafely extracts AcroForm widget text, searches it, and auto-renders form pages", async () => {
+  const formPdf = buildMultiPagePdf({
+    pages: [
+      {
+        lines: [
+          "PASSENGER REGISTRATION FORM",
+          "Surname and Given Name must match passport exactly.",
+        ],
+        formFields: [
+          { name: "Surname", value: "Nikolaenkov" },
+          { name: "GivenName", value: "Grigorii" },
+          { name: "Arrival", value: "29.12.2026" },
+        ],
+      },
+    ],
+  });
+
+  const [autoResult, textResult, searchResult] = await Promise.all([
+    readPdfBytesSafely(formPdf, { mode: "auto" }),
+    readPdfBytesSafely(formPdf, { mode: "text" }),
+    readPdfBytesSafely(formPdf, { search: "nikolaenkov" }),
+  ]);
+
+  strictEqual(autoResult.pages?.[0]?.has_form_fields, true);
+  match(autoResult.pages?.[0]?.text ?? "", /Nikolaenkov/);
+  match(autoResult.pages?.[0]?.text ?? "", /Grigorii/);
+  match(autoResult.pages?.[0]?.text ?? "", /29\.12\.2026/);
+  strictEqual(autoResult.rendered_pages.length, 1);
+
+  strictEqual(textResult.pages?.[0]?.has_form_fields, true);
+  match(textResult.pages?.[0]?.text ?? "", /Nikolaenkov/);
+  strictEqual(textResult.rendered_pages.length, 0);
+  match(textResult.note ?? "", /mode="images"/);
+
+  strictEqual(searchResult.search?.matches.length, 1);
+  match(searchResult.search?.matches[0]?.snippet ?? "", /Nikolaenkov/);
+}, 15_000);
+
+test("readPdfBytesSafely flushes large rendered page payloads past the OS pipe buffer without truncation", async () => {
+  const heavyImagePdf = buildMultiPagePdf({
+    pages: [{ noisyImage: { width: 320, height: 320 } }],
+  });
+
+  for (let iteration = 0; iteration < 5; iteration++) {
+    const result = await readPdfBytesSafely(heavyImagePdf, {
+      pages: "1",
+      mode: "images",
+    });
+    strictEqual(result.rendered_pages.length, 1);
+    const rendered = result.rendered_pages[0];
+    ok(rendered);
+    ok(
+      rendered.base64.length > 150_000,
+      `Expected >150KB base64 payload, got ${rendered.base64.length}`,
+    );
+  }
+}, 20_000);
 
 test("readPdfBytesSafely fails safely on corrupted PDFs and respects AbortSignal", async () => {
   await rejects(

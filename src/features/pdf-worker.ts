@@ -1,3 +1,5 @@
+import type { PDFDocument } from "mupdf";
+
 const disabledNetwork = () => {
   throw new Error("Network access is disabled in the PDF worker.");
 };
@@ -25,6 +27,8 @@ export type PdfPageText = {
   page: number;
   text: string;
   likely_scanned?: boolean;
+  has_form_fields?: boolean;
+  has_annotations?: boolean;
   truncated?: boolean;
 };
 
@@ -83,6 +87,23 @@ const MAX_METADATA_VALUE_CHARS = 300;
 const MAX_RENDER_LONG_SIDE = 1568;
 const PNG_TO_JPEG_THRESHOLD_BYTES = 350_000;
 const MAX_PAGE_IMAGE_BYTES = 2 * 1024 * 1024;
+const VISUAL_ANNOTATION_TYPES = new Set([
+  "FreeText",
+  "Line",
+  "Square",
+  "Circle",
+  "Polygon",
+  "PolyLine",
+  "Highlight",
+  "Underline",
+  "Squiggly",
+  "StrikeOut",
+  "Redact",
+  "Stamp",
+  "Caret",
+  "Ink",
+  "Watermark",
+]);
 
 function sanitizeText(value: string): string {
   let sanitized = "";
@@ -232,20 +253,21 @@ async function runWorker(): Promise<PdfWorkerResponse> {
 
   const doc = mupdf.Document.openDocument(pdfBytes, "application/pdf");
   try {
-    if (!doc.isPDF()) {
+    const pdfDoc: PDFDocument | null = doc.asPDF();
+    if (!pdfDoc) {
       return {
         ok: false,
         error: "File is not a valid or readable PDF document.",
       };
     }
-    if (doc.needsPassword()) {
+    if (pdfDoc.needsPassword()) {
       return {
         ok: false,
         error: "PDF is password-protected and cannot be read.",
       };
     }
 
-    const totalPages = doc.countPages();
+    const totalPages = pdfDoc.countPages();
     if (!Number.isInteger(totalPages) || totalPages < 1) {
       return { ok: false, error: "PDF contains no readable pages." };
     }
@@ -259,7 +281,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
     ] as const;
     const metadata: Record<string, string> = {};
     for (const [key, outputKey] of metadataFields) {
-      const value = doc.getMetaData(key);
+      const value = pdfDoc.getMetaData(key);
       if (!value) continue;
       const sanitized = sanitizeText(value).replaceAll(/\s+/g, " ").trim();
       if (!sanitized) continue;
@@ -272,7 +294,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
 
     let outline: PdfOutlineEntry[] | undefined;
     if (!request.pages && !request.search) {
-      const rawOutline = doc.loadOutline();
+      const rawOutline = pdfDoc.loadOutline();
       if (rawOutline?.length) {
         const entries: PdfOutlineEntry[] = [];
         const pushItem = (
@@ -307,12 +329,45 @@ async function runWorker(): Promise<PdfWorkerResponse> {
       }
     }
 
-    const extractPageText = (pageNumber: number): string => {
-      const page = doc.loadPage(pageNumber - 1);
+    const extractPageData = (
+      pageNumber: number,
+    ): {
+      text: string;
+      hasFormFields: boolean;
+      hasAnnotations: boolean;
+    } => {
+      const page = pdfDoc.loadPage(pageNumber - 1);
       try {
+        const hasFormFields = page.getWidgets().length > 0;
+        const annotations = page.getAnnotations();
+        const hasAnnotations = annotations.some((annotation) =>
+          VISUAL_ANNOTATION_TYPES.has(annotation.getType()),
+        );
+        if (hasFormFields || annotations.length > 0) {
+          const displayList = page.toDisplayList(true);
+          try {
+            const structuredText = displayList.toStructuredText("dehyphenate");
+            try {
+              return {
+                text: normalizePageText(structuredText.asText()),
+                hasFormFields,
+                hasAnnotations,
+              };
+            } finally {
+              structuredText.destroy();
+            }
+          } finally {
+            displayList.destroy();
+          }
+        }
+
         const structuredText = page.toStructuredText("dehyphenate");
         try {
-          return normalizePageText(structuredText.asText());
+          return {
+            text: normalizePageText(structuredText.asText()),
+            hasFormFields: false,
+            hasAnnotations: false,
+          };
         } finally {
           structuredText.destroy();
         }
@@ -322,7 +377,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
     };
 
     const renderPage = (pageNumber: number): PdfRenderedPage => {
-      const page = doc.loadPage(pageNumber - 1);
+      const page = pdfDoc.loadPage(pageNumber - 1);
       try {
         const [x0, y0, x1, y1] = page.getBounds();
         const longestSide = Math.max(1, Math.abs(x1 - x0), Math.abs(y1 - y0));
@@ -384,7 +439,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
 
       for (const pageNumber of candidatePages) {
         searchedPages++;
-        const text = extractPageText(pageNumber);
+        const { text } = extractPageData(pageNumber);
         for (const snippet of buildSearchSnippets(text, normalizedQuery)) {
           matches.push({ page: pageNumber, snippet });
           if (matches.length >= MAX_SEARCH_MATCHES) {
@@ -429,15 +484,21 @@ async function runWorker(): Promise<PdfWorkerResponse> {
     let nextPage: number | undefined;
 
     for (const pageNumber of selectedPages) {
-      const text = extractPageText(pageNumber);
+      const { text, hasFormFields, hasAnnotations } =
+        extractPageData(pageNumber);
       const likelyScanned =
         countNonWhitespace(text) < SCANNED_PAGE_TEXT_THRESHOLD;
+      const pageFlags = {
+        ...(likelyScanned ? { likely_scanned: true } : {}),
+        ...(hasFormFields ? { has_form_fields: true } : {}),
+        ...(hasAnnotations ? { has_annotations: true } : {}),
+      };
 
       if (mode === "images") {
         extractedPages.push({
           page: pageNumber,
           text: text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text,
-          ...(likelyScanned ? { likely_scanned: true } : {}),
+          ...pageFlags,
         });
         continue;
       }
@@ -448,7 +509,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
             page: pageNumber,
             text: `${text.slice(0, Math.max(0, remainingChars - 1)).trimEnd()}…`,
             truncated: true,
-            ...(likelyScanned ? { likely_scanned: true } : {}),
+            ...pageFlags,
           });
           truncated = true;
           if (pageNumber < totalPages) nextPage = pageNumber + 1;
@@ -462,7 +523,7 @@ async function runWorker(): Promise<PdfWorkerResponse> {
       extractedPages.push({
         page: pageNumber,
         text,
-        ...(likelyScanned ? { likely_scanned: true } : {}),
+        ...pageFlags,
       });
       remainingChars -= text.length;
     }
@@ -474,22 +535,25 @@ async function runWorker(): Promise<PdfWorkerResponse> {
       nextPage = lastReturnedPage + 1;
     }
 
-    const scannedPages = extractedPages
-      .filter((page) => page.likely_scanned)
+    const autoRenderPages = extractedPages
+      .filter(
+        (page) =>
+          page.likely_scanned || page.has_form_fields || page.has_annotations,
+      )
       .map((page) => page.page);
     const pagesToRender =
       mode === "images"
         ? selectedPages.slice(0, MAX_RENDER_PAGES)
         : mode === "auto"
-          ? scannedPages.slice(0, MAX_AUTO_RENDER_PAGES)
+          ? autoRenderPages.slice(0, MAX_AUTO_RENDER_PAGES)
           : [];
 
     const renderedPages: PdfRenderedPage[] = [];
     let renderNote: string | undefined;
-    if (mode === "auto" && scannedPages.length > MAX_AUTO_RENDER_PAGES) {
-      renderNote = `Rendered the first ${MAX_AUTO_RENDER_PAGES} scanned pages as images; request additional pages with pages and mode="images".`;
-    } else if (mode === "text" && scannedPages.length > 0) {
-      renderNote = `Pages ${scannedPages.join(", ")} appear scanned or textless; call read_pdf with mode="images" to inspect them visually.`;
+    if (mode === "auto" && autoRenderPages.length > MAX_AUTO_RENDER_PAGES) {
+      renderNote = `Rendered the first ${MAX_AUTO_RENDER_PAGES} scanned, form, or annotated pages as images; request additional pages with pages and mode="images".`;
+    } else if (mode === "text" && autoRenderPages.length > 0) {
+      renderNote = `Pages ${autoRenderPages.join(", ")} appear scanned, interactive forms, or annotated; call read_pdf with mode="images" to inspect them visually.`;
     }
 
     for (const pageNumber of pagesToRender) {
@@ -518,15 +582,20 @@ async function runWorker(): Promise<PdfWorkerResponse> {
   }
 }
 
+async function writeResponseAndExit(
+  response: PdfWorkerResponse,
+): Promise<never> {
+  await Bun.write(Bun.stdout, JSON.stringify(response));
+  process.exit(0);
+}
+
 try {
   const response = await runWorker();
-  process.stdout.write(JSON.stringify(response));
-  process.exit(0);
+  await writeResponseAndExit(response);
 } catch (error) {
   const failure: PdfWorkerFailure = {
     ok: false,
     error: formatPdfError(error),
   };
-  process.stdout.write(JSON.stringify(failure));
-  process.exit(0);
+  await writeResponseAndExit(failure);
 }

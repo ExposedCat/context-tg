@@ -44,7 +44,7 @@ export const readPdfToolDefinition = {
         type: "string",
         enum: ["auto", "text", "images"],
         description:
-          'Optional reading mode. "auto" (default) extracts text and automatically renders up to 3 scanned/textless pages as images. "text" extracts text only. "images" renders up to 4 selected pages into vision for charts, tables, diagrams, slides, or scans.',
+          'Optional reading mode. "auto" (default) extracts text (including form fields and annotations) and automatically renders up to 3 scanned, form, or annotated pages as images. "text" extracts text only. "images" renders up to 4 selected pages into vision for charts, tables, diagrams, slides, forms, or scans.',
       },
     },
     additionalProperties: false,

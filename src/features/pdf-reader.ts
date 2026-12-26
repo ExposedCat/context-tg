@@ -203,7 +203,13 @@ export async function readPdfBytesSafely(
         try {
           parsed = JSON.parse(stdoutText) as PdfWorkerResponse;
         } catch {
-          throw new Error("PDF worker returned malformed output.");
+          const stderrText = new TextDecoder()
+            .decode(stderrResult.bytes)
+            .trim();
+          const detail = stderrText
+            ? `exit ${exitCode}, ${stdoutResult.bytes.byteLength} bytes, stderr: ${stderrText.slice(0, 200)}`
+            : `exit ${exitCode}, ${stdoutResult.bytes.byteLength} bytes`;
+          throw new Error(`PDF worker returned malformed output (${detail}).`);
         }
 
         if (!parsed.ok) {
