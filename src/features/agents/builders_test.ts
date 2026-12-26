@@ -87,6 +87,12 @@ test("agents receive formatting and memory guidance for their capabilities", () 
       agent.id !== "guest",
     );
     ok(
+      respondingSection.includes(
+        "Never simply repeat or echo back what the user wrote as your reply.",
+      ),
+      `${agent.id}: missing no-echo rule`,
+    );
+    ok(
       instructions.includes(
         "Current chat participants went PEGI18 verification",
       ),
