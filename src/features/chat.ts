@@ -1428,6 +1428,10 @@ const TOOL_USAGE_EMOJIS: Partial<
     id: "5877597667231534929",
     fallback: "🛒",
   },
+  housik_set_shopping_item_image: {
+    id: "5877597667231534929",
+    fallback: "🛒",
+  },
   housik_delete_shopping_item: { id: "5877597667231534929", fallback: "🛒" },
   housik_save_bring_item: { id: "5877597667231534929", fallback: "🛒" },
   housik_toggle_bring_item: { id: "5877597667231534929", fallback: "🛒" },

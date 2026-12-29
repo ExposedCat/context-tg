@@ -4,6 +4,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type OpenAI from "openai";
 import type { Database } from "./database.ts";
 import { APP_ENV } from "./env.ts";
+import {
+  downloadTelegramImageDataUrl,
+  downloadWebImageDataUrl,
+  getImageById,
+} from "./images.ts";
 import type {
   FunctionToolRunner,
   LlmImageInput,
@@ -11,6 +16,15 @@ import type {
 } from "./llm-tools/types.ts";
 
 const logError = createDebug("app:housik-mcp:error");
+const TG_IMAGE_MARKDOWN_PATTERN =
+  /^!\[[^\]\r\n]*\]\(tg:\/\/(?:photo|document)\?id=([A-Za-z0-9_-]{1,64})\)$/;
+const TG_IMAGE_URI_PATTERN =
+  /^tg:\/\/(?:photo|document)\?id=([A-Za-z0-9_-]{1,64})$/;
+const HOUSIK_IMAGE_PROPERTY = {
+  type: "string",
+  description:
+    "Image to upload: a saved image ID from generate_image or a tg://photo / tg://document reference (e.g. image_...), or a direct HTTP(S) image URL.",
+} as const;
 
 export type ChatHousikTripTable = {
   chat_id: number;
@@ -153,6 +167,68 @@ function extractInputImages(content: unknown): LlmImageInput[] {
   return images;
 }
 
+function getHttpUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.href
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractSavedImageId(reference: string): string {
+  return (
+    TG_IMAGE_MARKDOWN_PATTERN.exec(reference)?.[1] ??
+    TG_IMAGE_URI_PATTERN.exec(reference)?.[1] ??
+    reference
+  );
+}
+
+function extractBase64FromDataUrl(dataUrl: string): string {
+  const commaIndex = dataUrl.indexOf(",");
+  if (commaIndex === -1) {
+    throw new Error("Failed to encode image as base64.");
+  }
+  return dataUrl.slice(commaIndex + 1);
+}
+
+async function resolveHousikImageBase64(
+  reference: string,
+  database: Database,
+  options: Parameters<FunctionToolRunner>[2],
+): Promise<string> {
+  const trimmed = reference.trim();
+  if (!trimmed) {
+    throw new Error("Image reference cannot be empty.");
+  }
+
+  const url = getHttpUrl(trimmed);
+  if (url) {
+    const dataUrl = await downloadWebImageDataUrl(url, options?.signal);
+    return extractBase64FromDataUrl(dataUrl);
+  }
+
+  if (!options?.api) {
+    throw new Error("Cannot load saved image: Telegram API is unavailable.");
+  }
+
+  const imageId = extractSavedImageId(trimmed);
+  const stored = await getImageById(database, imageId);
+  if (!stored) {
+    throw new Error(`Unknown saved image id: ${imageId}`);
+  }
+
+  const dataUrl = await downloadTelegramImageDataUrl(
+    options.api,
+    stored.file_id,
+    undefined,
+    options.signal,
+  );
+  return extractBase64FromDataUrl(dataUrl);
+}
+
 export async function listUserHousikTrips(
   userId: number,
   options: { allowedTripIds?: string[]; signal?: AbortSignal } = {},
@@ -246,8 +322,25 @@ export async function connectHousikMcp(
         const {
           telegramUserId: _telegramUserId,
           allowedTripIds: _allowedTripIds,
-          ...properties
+          ...rawProperties
         } = tool.inputSchema.properties ?? {};
+        const hasImageBase64 = Object.hasOwn(rawProperties, "imageBase64");
+        const hasClearOption = Object.hasOwn(rawProperties, "clear");
+        const properties = hasImageBase64
+          ? (() => {
+              const { imageBase64: _imageBase64, ...rest } = rawProperties;
+              return { ...rest, image: HOUSIK_IMAGE_PROPERTY };
+            })()
+          : rawProperties;
+        const required =
+          tool.inputSchema.required
+            ?.filter(
+              (key: string) =>
+                key !== "telegramUserId" && key !== "allowedTripIds",
+            )
+            .map((key: string) =>
+              hasImageBase64 && key === "imageBase64" ? "image" : key,
+            ) ?? [];
         definitions.push({
           type: "function",
           name,
@@ -255,11 +348,7 @@ export async function connectHousikMcp(
           parameters: {
             ...tool.inputSchema,
             properties,
-            required:
-              tool.inputSchema.required?.filter(
-                (key: string) =>
-                  key !== "telegramUserId" && key !== "allowedTripIds",
-              ) ?? [],
+            required,
           },
           strict: false,
         });
@@ -270,11 +359,49 @@ export async function connectHousikMcp(
           );
           if (currentAllowed.length === 0)
             throw new Error("No Housik trips are enabled for this chat.");
+
+          const forwardArgs: Record<string, unknown> = { ...args };
+          if (hasImageBase64) {
+            const rawImage = forwardArgs.image;
+            delete forwardArgs.image;
+            delete forwardArgs.imageBase64;
+            const isClearing = hasClearOption && forwardArgs.clear === true;
+
+            if (rawImage !== undefined) {
+              if (typeof rawImage !== "string" || !rawImage.trim()) {
+                throw new Error(
+                  "image must be a saved image ID or direct HTTP(S) image URL.",
+                );
+              }
+              if (isClearing) {
+                throw new Error(
+                  "Provide either image or clear=true, not both.",
+                );
+              }
+              forwardArgs.imageBase64 = await resolveHousikImageBase64(
+                rawImage,
+                database,
+                options,
+              );
+            } else if (!isClearing) {
+              if (hasClearOption) {
+                throw new Error(
+                  "Provide an image (saved image ID or direct HTTP(S) URL) or set clear=true.",
+                );
+              }
+              if (required.includes("image")) {
+                throw new Error(
+                  "image is required (saved image ID or direct HTTP(S) URL).",
+                );
+              }
+            }
+          }
+
           const callResult = await client.callTool(
             {
               name: tool.name,
               arguments: {
-                ...args,
+                ...forwardArgs,
                 telegramUserId: userId,
                 allowedTripIds: currentAllowed,
               },
