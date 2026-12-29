@@ -149,7 +149,7 @@ type CancelScheduleResult = "canceled" | "not_active" | "not_found";
 const logDebug = createDebug("app:schedules:debug");
 const logError = createDebug("app:schedules:error");
 
-const MAX_ACTIVE_SCHEDULED_MESSAGES_PER_CHAT = 5;
+const MAX_ACTIVE_SCHEDULED_MESSAGES_PER_CHAT = 100;
 const MAX_ACTIVE_CRON_MESSAGES_PER_CHAT = 10;
 const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
 const MAX_SHORT_ELABORATION_LENGTH = 80;

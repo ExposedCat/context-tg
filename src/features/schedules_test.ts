@@ -6,8 +6,10 @@ import { MIN_RECURRENCE_MS } from "./recurrence.ts";
 import {
   cancelCronMessage,
   createCronMessage,
+  createScheduledMessage,
   getScheduleList,
   listActiveCronMessages,
+  listActiveScheduledMessages,
   sendCronMessage,
   startScheduleDispatcher,
   stopScheduleDispatcher,
@@ -67,6 +69,41 @@ test("recurring creation stores RRULE, time zone, next occurrence and forum topi
       }),
       /5 minutes/,
     );
+  } finally {
+    await database.destroy();
+    setSystemTime();
+  }
+});
+
+test("one-time scheduled messages enforce the 100-per-chat cap and chat isolation", async () => {
+  setSystemTime(NOW);
+  const database = await fixture();
+  try {
+    for (let i = 0; i < 100; i++) {
+      await createScheduledMessage(database, {
+        chatId: 42,
+        message: `Reminder ${i + 1}`,
+        shortElaboration: `Slot ${i + 1}`,
+        at: new Date(NOW + (i + 1) * 60_000).toISOString(),
+      });
+    }
+    await rejects(
+      createScheduledMessage(database, {
+        chatId: 42,
+        message: "Reminder 101",
+        shortElaboration: "Overflow slot",
+        at: new Date(NOW + 101 * 60_000).toISOString(),
+      }),
+      /100 scheduled messages/,
+    );
+    await createScheduledMessage(database, {
+      chatId: 99,
+      message: "Other chat reminder",
+      shortElaboration: "Other chat",
+      at: new Date(NOW + 60_000).toISOString(),
+    });
+    strictEqual((await listActiveScheduledMessages(database, 42)).length, 100);
+    strictEqual((await listActiveScheduledMessages(database, 99)).length, 1);
   } finally {
     await database.destroy();
     setSystemTime();
